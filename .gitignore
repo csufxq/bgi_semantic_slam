@@ -1,0 +1,10 @@
+build/
+devel/
+install/
+logs/
+*.bag
+*.pcd
+*.pt
+*.pth
+__pycache__/
+.vscode/

@@ -8,3 +8,5 @@ logs/
 *.pth
 __pycache__/
 .vscode/
+third_party/
+datasets/*_work/

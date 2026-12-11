@@ -1,0 +1,214 @@
+Panels:
+  - Class: rviz/Displays
+    Help Height: 0
+    Name: Displays
+    Property Tree Widget:
+      Expanded:
+        - /Global Options1
+        - /Semantic Mapping1
+      Splitter Ratio: 0.58
+    Tree Height: 520
+  - Class: rviz/Views
+    Name: Views
+  - Class: rviz/Time
+    Experimental: false
+    Name: Time
+    SyncMode: 0
+    SyncSource: ""
+Preferences:
+  PromptSaveOnExit: true
+Toolbars:
+  toolButtonStyle: 2
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Alpha: 0.35
+      Cell Size: 2
+      Class: rviz/Grid
+      Color: 90; 90; 95
+      Enabled: true
+      Line Style:
+        Line Width: 0.03
+        Value: Lines
+      Name: Grid
+      Normal Cell Count: 0
+      Offset:
+        X: 0
+        Y: 0
+        Z: 0
+      Plane: XY
+      Plane Cell Count: 50
+      Reference Frame: <Fixed Frame>
+      Value: true
+    - Class: rviz/Group
+      Displays:
+        - Alpha: 0.85
+          Class: rviz/PointCloud2
+          Color: 255; 255; 255
+          Color Transformer: FlatColor
+          Decay Time: 0
+          Enabled: true
+          Name: Current LiDAR Scan
+          Position Transformer: XYZ
+          Queue Size: 5
+          Selectable: false
+          Size (Pixels): 3
+          Size (m): 0.05
+          Style: Points
+          Topic: /cloud_registered
+          Unreliable: false
+          Use Fixed Frame: true
+          Value: true
+        - Alpha: 0.7
+          Class: rviz/PointCloud2
+          Color: 180; 180; 188
+          Color Transformer: RGB8
+          Decay Time: 0
+          Enabled: true
+          Name: 3D Mapping Background (FAST-LIO2)
+          Position Transformer: XYZ
+          Queue Size: 2
+          Selectable: false
+          Size (Pixels): 2
+          Size (m): 0.04
+          Style: Points
+          Topic: /semantic/bg_map
+          Unreliable: false
+          Use Fixed Frame: true
+          Value: true
+        - Alpha: 1
+          Class: rviz/PointCloud2
+          Color: 0; 255; 80
+          Color Transformer: RGB8
+          Decay Time: 0
+          Enabled: true
+          Name: Colored Tree Trunks (3D Map)
+          Position Transformer: XYZ
+          Queue Size: 2
+          Selectable: true
+          Size (Pixels): 5
+          Size (m): 0.08
+          Style: Flat Squares
+          Topic: /semantic/matched_map
+          Unreliable: false
+          Use Fixed Frame: true
+          Value: true
+        - Alpha: 1
+          Class: rviz/PointCloud2
+          Color: 0; 255; 80
+          Color Transformer: RGB8
+          Decay Time: 0
+          Enabled: true
+          Name: Colored Tree Trunks (Current Frame)
+          Position Transformer: XYZ
+          Queue Size: 2
+          Selectable: true
+          Size (Pixels): 6
+          Size (m): 0.09
+          Style: Flat Squares
+          Topic: /semantic/matched_cloud
+          Unreliable: false
+          Use Fixed Frame: true
+          Value: true
+        - Alpha: 0.75
+          Class: rviz/PointCloud2
+          Color: 0; 180; 255
+          Color Transformer: RGB8
+          Decay Time: 0
+          Enabled: false
+          Name: Camera 2D->3D Trunk Cloud (Debug)
+          Position Transformer: XYZ
+          Queue Size: 2
+          Selectable: false
+          Size (Pixels): 3
+          Size (m): 0.04
+          Style: Points
+          Topic: /semantic/object_rgbd_cloud
+          Unreliable: false
+          Use Fixed Frame: true
+          Value: false
+      Enabled: true
+      Name: Semantic Mapping
+    - Class: rviz/Image
+      Enabled: true
+      Image Topic: /semantic/seg_image
+      Max Value: 1
+      Median window: 5
+      Min Value: 0
+      Name: Real-Time Tree Trunk Segmentation
+      Normalize Range: true
+      Queue Size: 2
+      Transport Hint: raw
+      Unreliable: false
+      Value: true
+    - Alpha: 1
+      Buffer Length: 2
+      Class: rviz/Path
+      Color: 25; 255; 255
+      Enabled: true
+      Line Style: Lines
+      Line Width: 0.1
+      Name: Trajectory Path
+      Topic: /path
+      Unreliable: false
+      Value: true
+    - Angle Tolerance: 0.1
+      Class: rviz/Odometry
+      Covariance:
+        Value: false
+      Enabled: true
+      Keep: 1
+      Name: Odometry
+      Position Tolerance: 0.1
+      Shape:
+        Alpha: 1
+        Axes Length: 1.0
+        Axes Radius: 0.1
+        Value: Axes
+      Topic: /Odometry
+      Unreliable: false
+      Value: true
+  Enabled: true
+  Global Options:
+    Background Color: 20; 22; 26
+    Default Light: true
+    Fixed Frame: camera_init
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz/Interact
+      Hide Inactive Objects: true
+    - Class: rviz/MoveCamera
+    - Class: rviz/Select
+    - Class: rviz/FocusCamera
+    - Class: rviz/Measure
+  Value: true
+  Views:
+    Current:
+      Class: rviz/Orbit
+      Distance: 22
+      Focal Point:
+        X: 10
+        Y: 0
+        Z: 1
+      Focal Shape Fixed Size: true
+      Focal Shape Size: 0.05
+      Invert Z Axis: false
+      Name: Current View
+      Near Clip Distance: 0.01
+      Pitch: 0.45
+      Target Frame: <Fixed Frame>
+      Value: Orbit (rviz)
+      Yaw: 3.14159
+    Saved: ~
+Window Geometry:
+  Displays:
+    collapsed: false
+  Height: 960
+  Hide Left Dock: false
+  Hide Right Dock: true
+  Real-Time Tree Trunk Segmentation:
+    collapsed: false
+  Width: 1580
+  X: 60
+  Y: 30

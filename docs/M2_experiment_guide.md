@@ -1,0 +1,152 @@
+# M2 阶段实验操作与核查指南（树干实时分割与 2D→3D 跨模态赋色建图）
+
+> **分支**：`exp/botanic`  
+> **依赖前置**：M1 阶段生成的 `datasets/1018_00_VLIO_rgbd.bag` 与官方标定 `config/botanic_calib.yaml`（参见 [M1_experiment_guide.md](M1_experiment_guide.md)）  
+> **当前阶段范围（M2-Part1）**：聚焦单一刚性语义目标 **树干（`tree trunk`）**，完成零样本轻量分割模型选型、2D 掩码 + 深度反投影、与 FAST-LIO2 3D 激光点云的跨模态匹配与统一赋色，以及一键 `roslaunch` + RViz 实时联动展示。（三个语义几何属性——直径、PCA 主方向、空间位置——将在下一小节商榷计算细节后接入。）
+
+---
+
+## 一、本阶段已完成的工作与实验流程
+
+整个 M2（Part1）共完成了 **5 个关键环节与对比实验**：
+
+1. **Python 3.11 GPU 环境与 ROS1 Noetic 直连打通**
+   * 在 M1 已建好的 `foundation_stereo` 环境（Python 3.11 + `torch 2.4.1+cu121`）中安装了 `ultralytics 8.4.233` 以及纯 Python ROS 桥接依赖（`rospkg`、`catkin_pkg`、`defusedxml`、`netifaces`）。
+   * 实测验证 `foundation_stereo` 环境的 Python 3.11 可直接 `import rospy` / `message_filters` / `sensor_msgs` / `nav_msgs`（图像与点云均通过 `np.frombuffer` / `tobytes` 零拷贝转换，不依赖 Python 3.8 编译的 `cv_bridge`），因此 GPU 分割节点可直接通过 `roslaunch` 一键拉起，无跨进程 IPC 延迟。
+
+2. **零样本轻量树干实例分割选型与提示工程（实验 1）**
+   * 选用 **Ultralytics `YOLOE-11s-seg`**（仅 **27 MB** 单阶段开放词汇实例分割模型，无需任何标注与训练）。
+   * 采用其内置的 **SAVPE 视觉提示机制**：运行 `scripts/test_yoloe_vp.py`，从 Frame 10 和 Frame 200 的少量典型树干框提取并 L2 归一化融合出一个仅 **3.2 KB** 的多视角树干视觉提示向量 `config/tree_trunk_pe.pt`（Frame 500、800 严格作为未见过的泛化测试帧）。
+   * **工程优势**：运行时直接加载 `yoloe-11s-seg.pt + config/tree_trunk_pe.pt`，无需加载 572 MB 的 MobileCLIP 文本编码器，节点启动 `< 1 s`、显存仅 **209 MB**、`imgsz=960` 下推理仅 **~13 ms（77 FPS）**。
+   * **掩码去重后处理**：加入**掩码包含度 NMS**（`overlap_thresh=0.40`，`min_area=350`），有效抑制同一棵树干出现“上段 + 全段”重叠重复框的问题。
+
+3. **2D 掩码 + 深度反投影得到相机系单物体点云（实验 2）**
+   * 对每个树干实例掩码执行 3×3 椭圆核形态学腐蚀（去掉边界深度跳变“飞点”）；
+   * 结合 M1 结论截取高精度深度区间 **`0.8 m – 12.0 m`**，并执行**中值 + IQR 鲁棒深度滤波**（`|Z - med| <= max(0.40, 1.5*IQR)`），剔除透过树皮边缘/树缝打到背景的异常点；
+   * 按校正内参 $K_{\text{rect}}$ 反投影至相机坐标系 $C_{\text{rect}}$，再经外参链 $T_W^I(t_{\text{img}}) \cdot T_I^{\text{livox}} \cdot T_{\text{livox}}^{C_{\text{rect}}}$ 映射至世界坐标系 `camera_init`。
+
+4. **3D–3D 跨模态匹配算法对比与改进（实验 3，关键突破）**
+   * **FAST-LIO2 近景配置适配**：新增 `src/FAST_LIO/config/botanic_avia_semantic.yaml`，将 `blind` 从 `4.0` 调小为 `0.5`，保证 1–4 m 黄金近景树干保留完整激光点云（保留原 `botanic_avia.yaml` 未动）。
+   * **对比实验（各向同性匹配 vs 射线感知 1-DoF 径向对齐匹配）**：
+     * 初版用固定 `0.22 m` 球面 KD-Tree 匹配时，发现 6–11 m 处树干因双目深度存在约 `0.25–0.50 m` 径向漂移而漏匹配（例如 Frame 500 仅匹配 22 点）。
+     * 改进为**两阶段射线感知匹配**：
+       1. 沿相机光心到物体质心的单位视线向量 $\hat{\mathbf{r}}$ 构造各向异性搜索管（横向容差紧缩至 `0.14 m`，径向容差随距离自适应 `clip(0.09 * d, 0.30, 1.40)`），求得激光表面与视觉表面之间的中位径向偏差 $\Delta z$；
+       2. 将视觉树干点云沿 $\hat{\mathbf{r}}$ 平移 $\Delta z$ 贴合到激光表面，再执行 **`0.16 m` 紧致各向同性 KD-Tree 匹配**。
+     * 通过 `scripts/verify_m2_trunk_matching.py` 在 4 帧（Frame 10 / 200 / 500 / 800）上定量对比，树干召回点数提升 **2×–18×**，且无地面/背景串色。
+
+5. **一键 `roslaunch` 集成与 RViz 实时建图+统一赋色调试（实验 4）**
+   * 编写实时 ROS1 节点 `src/FAST_LIO/scripts/semantic_trunk_node.py`、一键启动文件 `src/FAST_LIO/launch/mapping_botanic_semantic.launch` 及预配置 RViz 视图 `src/FAST_LIO/rviz_cfg/botanic_semantic.rviz`。
+   * **解决 RViz 实时建图不可见问题**：原 `Decay Time: 1000` 会因 2022 年 bag 时间戳与当前系统时间不匹配而被 RViz 全部丢弃；现改为节点内部维护向量化 3D 体素累加器 `FastVoxelAccumulator`，持续以 `latch=True` + RViz `Decay Time = 0` 发布：
+     * `/semantic/bg_map`（淡灰色实时 FAST-LIO2 全局 3D 背景建图，`0.12 m` 体素）
+     * `/semantic/matched_map`（所有识别出的树干**统一赋予同一种语义亮翠绿色 `RGB=(0, 255, 80)`**，`0.05 m` 体素）
+     * `/semantic/seg_image`（同色 2D 树干实时分割图）
+
+---
+
+## 二、产物清单与存储位置
+
+### 1. 纳入 Git 管理的配置、脚本与文档（位于 `exp/botanic` 分支）
+
+| 文件路径 | 作用说明 |
+| :--- | :--- |
+| `src/FAST_LIO/launch/mapping_botanic_semantic.launch` | **一键启动入口**：同时拉起 FAST-LIO2、实时树干分割赋色节点与预配置 RViz |
+| `src/FAST_LIO/scripts/semantic_trunk_node.py` | 实时 ROS1 节点：YOLOE 树干分割 + 2D→3D 射线感知匹配 + 实时 3D 背景/语义建图发布 |
+| `src/FAST_LIO/config/botanic_avia_semantic.yaml` | FAST-LIO2 语义建图专用配置（`blind: 0.5`，确保近景 1–4 m 树干激光点完整） |
+| `src/FAST_LIO/rviz_cfg/botanic_semantic.rviz` | 预配置 RViz 界面（含 2D 分割图像窗 + 3D 实时建图 + 统一亮绿色树干点云，全 `Decay Time: 0`） |
+| `config/tree_trunk_pe.pt` | 3.2 KB 离线提取的多视角树干 SAVPE 视觉提示向量（通过 `.gitignore` 白名单入库） |
+| `scripts/test_yoloe_vp.py` | 树干多视角 SAVPE 视觉提示向量生成与 4 帧分割基准脚本 |
+| `scripts/verify_m2_trunk_matching.py` | 离线 4 帧端到端验证脚本（输出 2D/3D 对比图与 3D 赋色 PLY） |
+| `docs/M2_experiment_guide.md` | 本文档（M2 实验操作、观察与后续规划指南） |
+| `docs/M2_experiment_results.md` | M2 实验结果展示与结论报告 |
+| `docs/assets/m2/*.jpg` | 结果报告引用的 5 张核心可视化图（共 2.1 MB） |
+
+### 2. 本地大体积模型与中间验证产物（已由 `.gitignore` 忽略，不入 Git）
+
+| 路径 | 大小 / 数量 | 内容说明 |
+| :--- | :---: | :--- |
+| `third_party/weights/yoloe-11s-seg.pt` | 27 MB | YOLOE-11s-seg 零样本实例分割权重（运行时必须存在） |
+| `datasets/1018_00_stereo_work/lidar_cache/` | 4 个 `.npy` | Frame 10/200/500/800 预提取的 Livox 原始点云缓存（供离线快速调参） |
+| `datasets/1018_00_stereo_work/seg_bench/grid_yoloe11s_imgsz960_clean.jpg` | 756 KB | 4 帧树干实例分割四宫格质检图 |
+| `datasets/1018_00_stereo_work/m2_verify/m2_panel_*.jpg` | 4 张 JPG | Frame 10/200/500/800 左右对比图（左：2D 分割 \| 右：匹配上的 3D 激光树干反投影） |
+| `datasets/1018_00_stereo_work/m2_verify/m2_matched_*.ply` | 4 个 PLY（~0.9 MB/个） | Frame 10/200/500/800 单帧跨模态匹配 3D 点云（灰背景 LiDAR + 彩色匹配树干 LiDAR） |
+
+---
+
+## 三、如何运行、观察与调参确认
+
+以下所有命令默认在 `/home/fxq/bgi_slam_ws` 目录下执行。
+
+### 1. 一键在 RViz 中观察实时 2D 树干分割 + 3D 实时建图与赋色
+
+```bash
+# 终端 1：启动 FAST-LIO2 + 实时树干分割与 3D 赋色节点 + RViz
+source /opt/ros/noetic/setup.bash
+source devel/setup.bash
+roslaunch fast_lio mapping_botanic_semantic.launch
+
+# 终端 2：播放 M1 生成的增强 RGB-D bag（-s 15 跳过开头 15 秒无激光数据空白段）
+rosbag play datasets/1018_00_VLIO_rgbd.bag -s 15
+```
+
+* **RViz 界面各显示项说明**：
+  * `Real-Time Tree Trunk Segmentation`（图像窗口）：订阅 `/semantic/seg_image`，显示实时 2D 树干轮廓、置信度、单棵树匹配激光点数（`L` 表示激光点，`d` 表示深度兜底点）以及耗时/累积体素数。若图像窗口遮挡中间 3D 区域，拖动其标题栏停靠到左下或右侧即可分屏查看。
+  * `Current LiDAR Scan`（`/cloud_registered`，白色）：当前帧实时激光扫描。
+  * `3D Mapping Background (FAST-LIO2)`（`/semantic/bg_map`，淡灰色）：实时累积的 FAST-LIO2 全局 3D 建图点云。
+  * `Colored Tree Trunks (3D Map)`（`/semantic/matched_map`，**亮翠绿色**）：所有匹配到的树干激光点云在全局 3D 地图上的实时累积赋色。
+  * `Colored Tree Trunks (Current Frame)`（`/semantic/matched_cloud`，亮翠绿色）：当前帧正在匹配赋色的树干点云。
+  * `Camera 2D->3D Trunk Cloud (Debug)`（`/semantic/object_rgbd_cloud`，默认关闭）：勾选后可直观对比相机反投影出的原始蓝色 3D 树干点云与激光匹配结果的位置关系。
+
+* **常用启动调参示例**：
+  ```bash
+  # 更换树干统一配色（例如亮橙红 255,70,30），并调低置信度提高远景树干召回
+  roslaunch fast_lio mapping_botanic_semantic.launch trunk_color_rgb:=255,70,30 conf:=0.08 max_depth:=14.0
+  ```
+
+### 2. 离线查看单帧 3D 赋色匹配点云（`m2_matched_000010.ply` 等）
+
+#### 方法 A：Open3D 交互查看（推荐）
+```bash
+conda activate foundation_stereo
+python -c "import open3d as o3d; pcd = o3d.io.read_point_cloud('datasets/1018_00_stereo_work/m2_verify/m2_matched_000010.ply'); o3d.visualization.draw_geometries([pcd], window_name='M2 Matched Colored LiDAR Trunks')"
+```
+
+#### 方法 B：系统自带 `pcl_viewer`
+```bash
+pcl_viewer datasets/1018_00_stereo_work/m2_verify/m2_matched_000010.ply
+```
+（按 `5` 确认 RGB 彩色显示，按 `+/-` 调点尺寸，按 `r` 重置视角，按 `q` 退出。）
+
+### 3. 查看离线 2D/3D 匹配对比图或重新评测其他参数
+```bash
+# 查看 4 帧分割图与 3D 激光匹配对比图
+eog datasets/1018_00_stereo_work/seg_bench/grid_yoloe11s_imgsz960_clean.jpg
+eog datasets/1018_00_stereo_work/m2_verify/m2_panel_*.jpg
+
+# 如需测试不同 conf 或 match_radius 对 4 帧离线匹配的影响：
+/home/fxq/anaconda3/envs/foundation_stereo/bin/python scripts/verify_m2_trunk_matching.py \
+  --lidar_cache_dir datasets/1018_00_stereo_work/lidar_cache \
+  --model_path third_party/weights/yoloe-11s-seg.pt \
+  --pe_path config/tree_trunk_pe.pt \
+  --conf 0.10 --imgsz 960 --match_radius 0.16
+```
+
+### 4. 如需重新生成树干提示向量（例如更换场景/新树种）
+修改 `scripts/test_yoloe_vp.py` 中参考帧的 2–3 个树干框坐标并重新运行，即可在 2 秒内刷新 `config/tree_trunk_pe.pt`：
+```bash
+/home/fxq/anaconda3/envs/foundation_stereo/bin/python scripts/test_yoloe_vp.py --imgsz 960 --conf 0.10
+```
+
+---
+
+## 四、后续阶段计划（下一步要做的事情）
+
+1. **M2-Part2：商榷并实现三个核心语义几何属性提取**
+   * 与你共同敲定每棵树干的三个语义属性计算细节：
+     * **空间位置**：3D 质心（或贴地根部点/胸高点）定义及是否做局部地面高度归一化；
+     * **3D PCA 主方向**：协方差特征分解 + 重力方向统一约定（$v_z \ge 0$）+ 线性度/倾角滤波剔除树冠分支干扰；
+     * **近似直径**：垂直主轴切片 + RANSAC 2D 圆拟合（或多高度切片中值半径），对比不同拟合方案在单侧遮挡下的鲁棒性。
+   * 在 RViz 中增加 `MarkerArray` 显示（3D 拟合圆柱 + PCA 主轴箭头 + 直径/位置悬浮标签）。
+2. **M3：多帧树干实例数据关联与全局语义地标融合**
+   * 维护全局 `TreeLandmarkMap`（将连续多帧观测到的同一棵树干做 3D 关联与点云增量合并，消除重复重影实例，并持续平滑更新其质心、主方向与直径，输出结构化 `landmarks.json`）。
+3. **M4：基于树干语义地标的跨模态重定位**
+   * 基于全局树干地标构建 SE(3) 不变**三角形/子图拓扑描述子**（边长 + 顶点树干直径 + 主轴夹角约束，参考 `STD` / `TreeLoc` / `Outram`），在重访或切分轨迹上验证单帧/短窗口 6-DoF 重定位精度与召回率。

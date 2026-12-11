@@ -5,6 +5,7 @@ logs/
 *.bag
 *.pcd
 *.pt
+!config/tree_trunk_pe.pt
 *.pth
 __pycache__/
 .vscode/

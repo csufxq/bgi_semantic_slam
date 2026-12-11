@@ -1,0 +1,48 @@
+<launch>
+<!-- One-click launch: FAST-LIO2 + Real-Time Tree-Trunk 2D->3D Semantic Coloring + RViz -->
+
+	<arg name="rviz" default="true" />
+	<arg name="model_path" default="$(find fast_lio)/../../third_party/weights/yoloe-11s-seg.pt" />
+	<arg name="text_pe_path" default="$(find fast_lio)/../../config/tree_trunk_pe.pt" />
+	<arg name="calib_yaml" default="$(find fast_lio)/../../config/botanic_calib.yaml" />
+	<arg name="conf" default="0.10" />
+	<arg name="imgsz" default="960" />
+	<arg name="match_radius" default="0.16" />
+	<arg name="max_depth" default="12.0" />
+	<!-- Unified RGB color for all segmented tree trunks (default: vivid green 0,255,80) -->
+	<arg name="trunk_color_rgb" default="0,255,80" />
+
+	<!-- 1. FAST-LIO2 (with blind=0.5m for near-field trunk LiDAR coverage) -->
+	<rosparam command="load" file="$(find fast_lio)/config/botanic_avia_semantic.yaml" />
+	<param name="feature_extract_enable" type="bool" value="0"/>
+	<param name="point_filter_num" type="int" value="3"/>
+	<param name="max_iteration" type="int" value="3" />
+	<param name="filter_size_surf" type="double" value="0.5" />
+	<param name="filter_size_map" type="double" value="0.5" />
+	<param name="cube_side_length" type="double" value="1000" />
+	<param name="runtime_pos_log_enable" type="bool" value="0" />
+	<node pkg="fast_lio" type="fastlio_mapping" name="laserMapping" output="screen" />
+
+	<!-- 2. Real-time Tree-Trunk Instance Segmentation + 2D->3D LiDAR Matching & Semantic Map -->
+	<node pkg="fast_lio" type="semantic_trunk_node.py" name="semantic_trunk_node" output="screen">
+		<param name="calib_yaml" value="$(arg calib_yaml)" />
+		<param name="model_path" value="$(arg model_path)" />
+		<param name="text_pe_path" value="$(arg text_pe_path)" />
+		<param name="prompt" value="tree trunk" />
+		<param name="conf" value="$(arg conf)" />
+		<param name="imgsz" value="$(arg imgsz)" />
+		<param name="match_radius" value="$(arg match_radius)" />
+		<param name="min_depth" value="0.8" />
+		<param name="max_depth" value="$(arg max_depth)" />
+		<param name="mask_erode_px" value="3" />
+		<param name="pixel_stride" value="2" />
+		<param name="local_map_frames" value="20" />
+		<param name="trunk_color_rgb" value="$(arg trunk_color_rgb)" />
+	</node>
+
+	<!-- 3. RViz with pre-configured 2D Seg Image Panel + Real-time 3D Background Map + Colored Semantic Trunks -->
+	<group if="$(arg rviz)">
+		<node launch-prefix="nice" pkg="rviz" type="rviz" name="rviz" args="-d $(find fast_lio)/rviz_cfg/botanic_semantic.rviz" />
+	</group>
+
+</launch>

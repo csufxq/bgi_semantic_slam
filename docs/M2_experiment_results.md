@@ -91,6 +91,8 @@
 | `/semantic/matched_cloud` | `PointCloud2` (`camera_init`) | `6,990` 点（当前帧） | 当前视野匹配到的树干激光点（统一亮翠绿 `RGB=(0,255,80)`） |
 | `/semantic/matched_map` | `PointCloud2` (`camera_init`, `latch`) | `12,357` 体素点（10s） | 全局 3D 地图上持续累积的统一亮绿色树干点云 |
 
+* **全局 3D 语义地图 `.pcd` 导出能力**：节点已集成退出自动落盘（`save_map_on_exit:=true`，默认目录 `src/FAST_LIO/PCD/semantic/`）及运行中即时保存服务 `/semantic/save_map`，可一键导出合并语义地图 `<prefix>_full_map.pcd`（淡灰背景 + 亮绿树干，自动剔除树干表面 10 cm 内重叠灰点）与纯树干点云 `<prefix>_trunks_only.pcd`，直接支持 `pcl_viewer` 离线审阅。
+
 ---
 
 ## 五、M2 阶段最终结论

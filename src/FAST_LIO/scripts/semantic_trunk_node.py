@@ -38,6 +38,45 @@ import rospy
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image, PointCloud2, PointField
 
+try:
+    from std_srvs.srv import Trigger, TriggerResponse
+except ImportError:
+    Trigger = None
+    TriggerResponse = None
+
+
+def save_pcd(path, pts, colors_rgb):
+    """Save XYZRGB point cloud in standard PCL binary .pcd (VERSION 0.7) for pcl_viewer."""
+    n = len(pts)
+    header = (
+        "# .PCD v0.7 - Point Cloud Data file format\n"
+        "VERSION 0.7\n"
+        "FIELDS x y z rgb\n"
+        "SIZE 4 4 4 4\n"
+        "TYPE F F F F\n"
+        "COUNT 1 1 1 1\n"
+        f"WIDTH {n}\n"
+        "HEIGHT 1\n"
+        "VIEWPOINT 0 0 0 1 0 0 0\n"
+        f"POINTS {n}\n"
+        "DATA binary\n"
+    )
+    r = colors_rgb[:, 0].astype(np.uint32)
+    g = colors_rgb[:, 1].astype(np.uint32)
+    b = colors_rgb[:, 2].astype(np.uint32)
+    rgb_u32 = (r << 16) | (g << 8) | b
+    rgb_f32 = rgb_u32.view(np.float32)
+
+    dtype = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("rgb", "<f4")])
+    data = np.empty(n, dtype=dtype)
+    data["x"] = pts[:, 0].astype(np.float32)
+    data["y"] = pts[:, 1].astype(np.float32)
+    data["z"] = pts[:, 2].astype(np.float32)
+    data["rgb"] = rgb_f32
+    with open(path, "wb") as f:
+        f.write(header.encode("ascii"))
+        data.tofile(f)
+
 
 def quat_to_rot(q):
     x, y, z, w = q
@@ -245,6 +284,10 @@ class SemanticTrunkNode:
         self.trunk_map_voxel = float(rospy.get_param("~trunk_map_voxel", 0.05))
         self.min_matched_pts = int(rospy.get_param("~min_matched_pts", 15))
         self.fallback_rgbd = bool(rospy.get_param("~fallback_rgbd", True))
+        self.save_map_on_exit = bool(rospy.get_param("~save_map_on_exit", True))
+        self.save_map_dir = str(rospy.get_param("~save_map_dir", "")).strip()
+        self.save_map_prefix = str(rospy.get_param("~save_map_prefix", "semantic")).strip() or "semantic"
+        self._saved_on_shutdown = False
 
         # Unified semantic color for ALL detected tree trunks (default vivid emerald green)
         color_str = str(rospy.get_param("~trunk_color_rgb", "0,255,80"))
@@ -277,6 +320,7 @@ class SemanticTrunkNode:
         self.odom_buf = collections.deque(maxlen=400)
 
         self.lidar_lock = threading.Lock()
+        self.trunk_lock = threading.Lock()
         self.lidar_frames = collections.deque(maxlen=self.local_map_frames)
         self.bg_map = FastVoxelAccumulator(self.bg_map_voxel, max_points=350000)
         self.trunk_map = FastVoxelAccumulator(self.trunk_map_voxel, max_points=250000)
@@ -303,9 +347,81 @@ class SemanticTrunkNode:
         self.sync = message_filters.ApproximateTimeSynchronizer([sub_rgb, sub_depth], queue_size=10, slop=0.03)
         self.sync.registerCallback(self.rgbd_cb)
 
+        if Trigger is not None:
+            self.srv_save_map = rospy.Service("/semantic/save_map", Trigger, self.handle_save_map)
+
+        rospy.on_shutdown(self.on_shutdown)
+
         self.worker = threading.Thread(target=self.process_loop, daemon=True)
         self.worker.start()
-        rospy.loginfo("[semantic_trunk] Node ready. Waiting for FAST-LIO2 + RGB-D topics...")
+        rospy.loginfo(
+            f"[semantic_trunk] Node ready. save_map_on_exit={self.save_map_on_exit}, "
+            f"save_map_dir='{self.save_map_dir}', prefix='{self.save_map_prefix}'"
+        )
+
+    def save_maps(self):
+        if not self.save_map_dir:
+            return False, "save_map_dir is empty; skipped saving PCD."
+
+        with self.lidar_lock:
+            bg_pts = self.bg_map.points.copy()
+        with self.trunk_lock:
+            trunk_pts = self.trunk_map.points.copy()
+
+        if len(bg_pts) == 0 and len(trunk_pts) == 0:
+            return False, "Both background map and trunk map are empty; nothing to save."
+
+        os.makedirs(self.save_map_dir, exist_ok=True)
+        saved_files = []
+
+        # 1. Save trunk-only semantic PCD
+        if len(trunk_pts) > 0:
+            trunk_rgb = np.tile(np.array([self.trunk_rgb], dtype=np.uint8), (len(trunk_pts), 1))
+            trunk_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_trunks_only.pcd")
+            save_pcd(trunk_path, trunk_pts, trunk_rgb)
+            saved_files.append(f"{trunk_path} ({len(trunk_pts)} pts)")
+
+        # 2. Save fused global semantic map PCD (gray background + colored tree trunks;
+        #    prune gray background points overlapping trunk surfaces for crisp visualization)
+        if len(bg_pts) > 0 and len(trunk_pts) > 0:
+            tree_t = cKDTree(trunk_pts)
+            d_bg, _ = tree_t.query(bg_pts, k=1, distance_upper_bound=0.10)
+            bg_clean = bg_pts[~np.isfinite(d_bg)]
+            bg_rgb = np.tile(np.array([self.bg_rgb], dtype=np.uint8), (len(bg_clean), 1))
+            trunk_rgb = np.tile(np.array([self.trunk_rgb], dtype=np.uint8), (len(trunk_pts), 1))
+            full_pts = np.vstack([bg_clean, trunk_pts])
+            full_rgb = np.vstack([bg_rgb, trunk_rgb])
+        elif len(bg_pts) > 0:
+            full_pts = bg_pts
+            full_rgb = np.tile(np.array([self.bg_rgb], dtype=np.uint8), (len(bg_pts), 1))
+        else:
+            full_pts = trunk_pts
+            full_rgb = np.tile(np.array([self.trunk_rgb], dtype=np.uint8), (len(trunk_pts), 1))
+
+        full_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_full_map.pcd")
+        save_pcd(full_path, full_pts, full_rgb)
+        saved_files.append(f"{full_path} ({len(full_pts)} pts)")
+
+        msg = "Saved global semantic PCD map(s): " + " | ".join(saved_files)
+        return True, msg
+
+    def handle_save_map(self, _req):
+        ok, msg = self.save_maps()
+        if ok:
+            rospy.loginfo(f"[semantic_trunk] {msg}")
+        else:
+            rospy.logwarn(f"[semantic_trunk] {msg}")
+        return TriggerResponse(success=ok, message=msg)
+
+    def on_shutdown(self):
+        if self._saved_on_shutdown or not self.save_map_on_exit:
+            return
+        self._saved_on_shutdown = True
+        try:
+            ok, msg = self.save_maps()
+            print(f"[semantic_trunk] {msg}", flush=True)
+        except Exception as exc:
+            print(f"[semantic_trunk] Failed to save PCD on exit: {exc}", flush=True)
 
     def odom_cb(self, msg):
         t = msg.header.stamp.to_sec()
@@ -514,7 +630,8 @@ class SemanticTrunkNode:
                             n_lpts = len(matched_l)
                             n_matched_inst += 1
                             matched_pts_all.append(matched_l)
-                            self.trunk_map.add(matched_l)
+                            with self.trunk_lock:
+                                self.trunk_map.add(matched_l)
                         elif self.fallback_rgbd:
                             pts_fb = voxel_downsample_xyz(pts_w_obj.astype(np.float32), self.local_voxel)
                             if len(pts_fb) >= self.min_matched_pts:
@@ -522,7 +639,8 @@ class SemanticTrunkNode:
                                 used_fallback = True
                                 n_matched_inst += 1
                                 matched_pts_all.append(pts_fb)
-                                self.trunk_map.add(pts_fb)
+                                with self.trunk_lock:
+                                    self.trunk_map.add(pts_fb)
 
                     # Unified semantic color for all tree trunks in 2D image (matches 3D map color!)
                     bgr_col = self.trunk_bgr
@@ -536,10 +654,13 @@ class SemanticTrunkNode:
                         tag += f" ({n_lpts}{'d' if used_fallback else 'L'})"
                     cv2.putText(vis, tag, (x1, max(20, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, bgr_col, 2)
 
+            with self.trunk_lock:
+                trunk_map_pts = self.trunk_map.points.copy()
+
             total_ms = (time.perf_counter() - t_start) * 1000.0
             status = (
                 f"Trunks: {n_det} det / {n_matched_inst} matched | "
-                f"Seg {seg_ms:.0f}ms | Total {total_ms:.0f}ms | TrunkVoxels: {len(self.trunk_map)}"
+                f"Seg {seg_ms:.0f}ms | Total {total_ms:.0f}ms | TrunkVoxels: {len(trunk_map_pts)}"
             )
             cv2.rectangle(vis, (0, 0), (W, 34), (20, 20, 20), -1)
             cv2.putText(vis, status, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
@@ -555,9 +676,9 @@ class SemanticTrunkNode:
                     pack_xyzrgb_uniform_pc2(np.empty((0, 3), dtype=np.float32), self.trunk_rgb, "camera_init", stamp)
                 )
 
-            if len(self.trunk_map) > 0:
+            if len(trunk_map_pts) > 0:
                 self.pub_matched_map.publish(
-                    pack_xyzrgb_uniform_pc2(self.trunk_map.points, self.trunk_rgb, "camera_init", stamp)
+                    pack_xyzrgb_uniform_pc2(trunk_map_pts, self.trunk_rgb, "camera_init", stamp)
                 )
 
             if rgbd_pts_all and self.pub_obj_rgbd.get_num_connections() > 0:

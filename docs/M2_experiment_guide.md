@@ -36,7 +36,7 @@
 
 5. **一键 `roslaunch` 集成与 RViz 实时建图+统一赋色调试（实验 4）**
    * 编写实时 ROS1 节点 `src/FAST_LIO/scripts/semantic_trunk_node.py`、一键启动文件 `src/FAST_LIO/launch/mapping_botanic_semantic.launch` 及预配置 RViz 视图 `src/FAST_LIO/rviz_cfg/botanic_semantic.rviz`。
-   * **解决 RViz 实时建图不可见问题**：原 `Decay Time: 1000` 会因 2022 年 bag 时间戳与当前系统时间不匹配而被 RViz 全部丢弃；现改为节点内部维护向量化 3D 体素累加器 `FastVoxelAccumulator`，持续以 `latch=True` + RViz `Decay Time = 0` 发布：
+   * **解决 RViz 实时建图不可见问题与自动保存全局 `.pcd` 地图**：原 `Decay Time: 1000` 会因 2022 年 bag 时间戳与当前系统时间不匹配而被 RViz 全部丢弃；现改为节点内部维护向量化 3D 体素累加器 `FastVoxelAccumulator`，持续以 `latch=True` + RViz `Decay Time = 0` 发布，并支持退出时（`Ctrl+C`）自动导出标准二进制 `.pcd` 全局语义地图（同时提供 `/semantic/save_map` 运行时即时保存服务）：
      * `/semantic/bg_map`（淡灰色实时 FAST-LIO2 全局 3D 背景建图，`0.12 m` 体素）
      * `/semantic/matched_map`（所有识别出的树干**统一赋予同一种语义亮翠绿色 `RGB=(0, 255, 80)`**，`0.05 m` 体素）
      * `/semantic/seg_image`（同色 2D 树干实时分割图）
@@ -50,7 +50,7 @@
 | 文件路径 | 作用说明 |
 | :--- | :--- |
 | `src/FAST_LIO/launch/mapping_botanic_semantic.launch` | **一键启动入口**：同时拉起 FAST-LIO2、实时树干分割赋色节点与预配置 RViz |
-| `src/FAST_LIO/scripts/semantic_trunk_node.py` | 实时 ROS1 节点：YOLOE 树干分割 + 2D→3D 射线感知匹配 + 实时 3D 背景/语义建图发布 |
+| `src/FAST_LIO/scripts/semantic_trunk_node.py` | 实时 ROS1 节点：YOLOE 树干分割 + 2D→3D 射线感知匹配 + 实时 3D 语义建图发布 + 退出自动保存全局 `.pcd` |
 | `src/FAST_LIO/config/botanic_avia_semantic.yaml` | FAST-LIO2 语义建图专用配置（`blind: 0.5`，确保近景 1–4 m 树干激光点完整） |
 | `src/FAST_LIO/rviz_cfg/botanic_semantic.rviz` | 预配置 RViz 界面（含 2D 分割图像窗 + 3D 实时建图 + 统一亮绿色树干点云，全 `Decay Time: 0`） |
 | `config/tree_trunk_pe.pt` | 3.2 KB 离线提取的多视角树干 SAVPE 视觉提示向量（通过 `.gitignore` 白名单入库） |
@@ -72,6 +72,7 @@
 | `datasets/1018_00_stereo_work/m2_verify_iso022/` | 4 张 JPG + 4 组 `.pcd/.ply` | 方案 A（各向同性固定球 `r=0.22 m`）消融产物（展示 6–11 m 漏配/断裂现象） |
 | `datasets/1018_00_stereo_work/m2_verify_iso060/` | 4 张 JPG + 4 组 `.pcd/.ply` | 方案 A（各向同性放大球 `r=0.60 m`）消融产物（展示树根地面与邻物串色现象） |
 | `datasets/1018_00_stereo_work/m2_verify_ablation/ablation_*.jpg` | 4 张高清 JPG | 单帧 4 列消融对比图（`2D Seg` \| `Plan A 0.22m` \| `Plan A 0.60m` \| `Plan B 0.16m`） |
+| `src/FAST_LIO/PCD/semantic/<prefix>_{full_map,trunks_only}.pcd` | 实时运行后生成 | 实时语义建图退出自动导出的全局 3D 语义地图（淡灰背景+亮绿树干）与纯树干点云（`*.pcd` 已由 `.gitignore` 忽略） |
 
 ---
 
@@ -99,10 +100,31 @@ rosbag play datasets/1018_00_VLIO_rgbd.bag -s 15
   * `Colored Tree Trunks (Current Frame)`（`/semantic/matched_cloud`，亮翠绿色）：当前帧正在匹配赋色的树干点云。
   * `Camera 2D->3D Trunk Cloud (Debug)`（`/semantic/object_rgbd_cloud`，默认关闭）：勾选后可直观对比相机反投影出的原始蓝色 3D 树干点云与激光匹配结果的位置关系。
 
-* **常用启动调参示例**：
+* **RViz 视口调节提示**：如果启动后右侧 3D 视口偏窄无法向左拖宽，可在顶部菜单 `Panels` 中取消勾选 `Time` 面板（或点 `Time` 面板右上角 `×` 关闭），随后即可自由拉宽右侧 3D 建图视口；也可双击 2D 图像标题栏将其拖成独立悬浮窗。
+
+* **全局 3D 语义地图自动保存（`.pcd`）与常用启动调参示例**：
+  * 播放完 bag 后在终端 1 按 `Ctrl+C` 退出节点，默认会自动保存两份标准二进制 `.pcd` 到 `src/FAST_LIO/PCD/semantic/`（运行时不退出也可通过 `rosservice call /semantic/save_map` 随时保存）：
+    * `<prefix>_full_map.pcd`：淡灰背景建图 + 亮绿色树干的完整全局 3D 语义地图（已自动剔除树干表面 10 cm 内重叠的灰点，显示更锐利）；
+    * `<prefix>_trunks_only.pcd`：仅包含匹配树干的全局 3D 点云。
   ```bash
-  # 更换树干统一配色（例如亮橙红 255,70,30），并调低置信度提高远景树干召回
-  roslaunch fast_lio mapping_botanic_semantic.launch trunk_color_rgb:=255,70,30 conf:=0.08 max_depth:=14.0
+  # 1) 默认运行：结束后按 Ctrl+C 自动导出 src/FAST_LIO/PCD/semantic/semantic_{full_map,trunks_only}.pcd
+  roslaunch fast_lio mapping_botanic_semantic.launch
+
+  # 2) 自定义输出目录和文件前缀（避免覆盖之前的结果）
+  roslaunch fast_lio mapping_botanic_semantic.launch save_map_dir:=/home/fxq/bgi_slam_ws/src/FAST_LIO/PCD/semantic save_map_prefix:=1018_run1
+
+  # 3) 更换树干统一配色、调低置信度，同时自定义保存前缀
+  roslaunch fast_lio mapping_botanic_semantic.launch trunk_color_rgb:=255,70,30 conf:=0.08 max_depth:=14.0 save_map_prefix:=orange_run1
+
+  # 4) 若临时调试不想保存 PCD，关闭开关即可
+  roslaunch fast_lio mapping_botanic_semantic.launch save_map_on_exit:=false
+
+  # 5) 运行过程中不退出节点，随时手动触发保存一次
+  rosservice call /semantic/save_map
+
+  # 6) 建图结束后直接用 pcl_viewer 打开查看（按 5 切换 RGB 模式，+/- 调点大小）
+  pcl_viewer src/FAST_LIO/PCD/semantic/semantic_full_map.pcd
+  pcl_viewer src/FAST_LIO/PCD/semantic/semantic_trunks_only.pcd
   ```
 
 ### 2. 离线查看单帧 3D 赋色匹配点云（`.pcd` / `.ply`）

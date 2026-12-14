@@ -44,6 +44,39 @@ PALETTE_RGB = np.array(
 )
 
 
+def save_pcd(path, pts, colors_rgb):
+    """Save XYZRGB point cloud in standard PCL binary .pcd (VERSION 0.7) for pcl_viewer."""
+    n = len(pts)
+    header = (
+        "# .PCD v0.7 - Point Cloud Data file format\n"
+        "VERSION 0.7\n"
+        "FIELDS x y z rgb\n"
+        "SIZE 4 4 4 4\n"
+        "TYPE F F F F\n"
+        "COUNT 1 1 1 1\n"
+        f"WIDTH {n}\n"
+        "HEIGHT 1\n"
+        "VIEWPOINT 0 0 0 1 0 0 0\n"
+        f"POINTS {n}\n"
+        "DATA binary\n"
+    )
+    r = colors_rgb[:, 0].astype(np.uint32)
+    g = colors_rgb[:, 1].astype(np.uint32)
+    b = colors_rgb[:, 2].astype(np.uint32)
+    rgb_u32 = (r << 16) | (g << 8) | b
+    rgb_f32 = rgb_u32.view(np.float32)
+
+    dtype = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("rgb", "<f4")])
+    data = np.empty(n, dtype=dtype)
+    data["x"] = pts[:, 0].astype(np.float32)
+    data["y"] = pts[:, 1].astype(np.float32)
+    data["z"] = pts[:, 2].astype(np.float32)
+    data["rgb"] = rgb_f32
+    with open(path, "wb") as f:
+        f.write(header.encode("ascii"))
+        data.tofile(f)
+
+
 def save_ply(path, pts, colors_rgb):
     n = len(pts)
     header = (
@@ -125,6 +158,26 @@ def filter_duplicate_masks(masks_raw, boxes, confs, H, W, overlap_thresh=0.40, m
     return kept_masks, kept_boxes, kept_confs
 
 
+def match_object_to_lidar_isotropic(pts_obj, pts_lidar, radius=0.22):
+    """Baseline Plan A: single-stage fixed-radius isotropic spherical 3D KD-Tree match."""
+    if len(pts_obj) == 0 or len(pts_lidar) == 0:
+        return np.empty(0, dtype=np.int64), 0.0
+
+    mn = pts_obj.min(axis=0) - radius
+    mx = pts_obj.max(axis=0) + radius
+    in_box = np.where(
+        (pts_lidar[:, 0] >= mn[0]) & (pts_lidar[:, 0] <= mx[0])
+        & (pts_lidar[:, 1] >= mn[1]) & (pts_lidar[:, 1] <= mx[1])
+        & (pts_lidar[:, 2] >= mn[2]) & (pts_lidar[:, 2] <= mx[2])
+    )[0]
+    if len(in_box) == 0:
+        return np.empty(0, dtype=np.int64), 0.0
+
+    tree = cKDTree(pts_obj)
+    dists, _ = tree.query(pts_lidar[in_box], k=1, distance_upper_bound=radius)
+    return in_box[np.isfinite(dists)], 0.0
+
+
 def match_object_to_lidar_radial(pts_obj, pts_lidar, cam_origin, lat_tol=0.14, tight_radius=0.16):
     """Two-stage ray-aware 3D-3D cross-modal matching:
     1. Anisotropic (tight lateral, depth-adaptive radial) search to estimate 1-DoF stereo depth bias dz.
@@ -192,7 +245,10 @@ def main():
     parser.add_argument("--out_dir", default="datasets/1018_00_stereo_work/m2_verify")
     parser.add_argument("--conf", type=float, default=0.10)
     parser.add_argument("--imgsz", type=int, default=960)
-    parser.add_argument("--match_radius", type=float, default=0.22)
+    parser.add_argument("--mode", choices=["radial", "isotropic"], default="radial",
+                        help="Matching mode: 'radial' (Plan B ray-aware) or 'isotropic' (Plan A fixed sphere)")
+    parser.add_argument("--match_radius", type=float, default=0.16)
+    parser.add_argument("--lat_tol", type=float, default=0.14)
     parser.add_argument("--max_depth", type=float, default=12.0)
     parser.add_argument("--frames", type=int, nargs="+", default=[10, 200, 500, 800])
     args = parser.parse_args()
@@ -260,11 +316,16 @@ def main():
                     med_z = float(np.median(pts_c[:, 2]))
                     pts_l_obj = (T_livox_crect[:3, :3] @ pts_c.T).T + T_livox_crect[:3, 3]
 
-                    # Step 3: Ray-aware 1-DoF radial alignment + tight 3D-3D matching with LiDAR
-                    cam_origin_l = T_livox_crect[:3, 3]
-                    hit_idx, dz = match_object_to_lidar_radial(
-                        pts_l_obj, pts_lidar, cam_origin_l, lat_tol=0.14, tight_radius=args.match_radius
-                    )
+                    # Step 3: 3D-3D cross-modal matching with LiDAR
+                    if args.mode == "isotropic":
+                        hit_idx, dz = match_object_to_lidar_isotropic(
+                            pts_l_obj, pts_lidar, radius=args.match_radius
+                        )
+                    else:
+                        cam_origin_l = T_livox_crect[:3, 3]
+                        hit_idx, dz = match_object_to_lidar_radial(
+                            pts_l_obj, pts_lidar, cam_origin_l, lat_tol=args.lat_tol, tight_radius=args.match_radius
+                        )
                     n_matched = len(hit_idx)
                     if n_matched > 0:
                         lidar_colors[hit_idx] = rgb_col
@@ -298,14 +359,20 @@ def main():
         )
 
         # Save side-by-side diagnostic image
+        mode_tag = (
+            f"Plan A Isotropic r={args.match_radius:.2f}m"
+            if args.mode == "isotropic"
+            else f"Plan B Ray-Aware r={args.match_radius:.2f}m"
+        )
         cv2.putText(vis_seg, f"Frame {fi} | 2D Tree-Trunk Seg ({seg_ms:.1f}ms)", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
-        cv2.putText(vis_match, f"Matched Colored 3D LiDAR Trunks ({match_ms:.1f}ms)", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
+        cv2.putText(vis_match, f"{mode_tag} ({match_ms:.1f}ms)", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
         panel = np.hstack([vis_seg, vis_match])
         cv2.imwrite(os.path.join(args.out_dir, f"m2_panel_{stem}.jpg"), panel, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
-        # Save colored 3D PLY (keep points within 25m for clean inspection)
+        # Save colored 3D PLY + PCD (keep points within 25m for clean inspection)
         near = np.linalg.norm(pts_lidar, axis=1) < 25.0
         save_ply(os.path.join(args.out_dir, f"m2_matched_{stem}.ply"), pts_lidar[near], lidar_colors[near])
+        save_pcd(os.path.join(args.out_dir, f"m2_matched_{stem}.pcd"), pts_lidar[near], lidar_colors[near])
 
 
 if __name__ == "__main__":

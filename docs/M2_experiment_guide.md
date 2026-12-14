@@ -28,11 +28,11 @@
 4. **3D–3D 跨模态匹配算法对比与改进（实验 3，关键突破）**
    * **FAST-LIO2 近景配置适配**：新增 `src/FAST_LIO/config/botanic_avia_semantic.yaml`，将 `blind` 从 `4.0` 调小为 `0.5`，保证 1–4 m 黄金近景树干保留完整激光点云（保留原 `botanic_avia.yaml` 未动）。
    * **对比实验（各向同性匹配 vs 射线感知 1-DoF 径向对齐匹配）**：
-     * 初版用固定 `0.22 m` 球面 KD-Tree 匹配时，发现 6–11 m 处树干因双目深度存在约 `0.25–0.50 m` 径向漂移而漏匹配（例如 Frame 500 仅匹配 22 点）。
-     * 改进为**两阶段射线感知匹配**：
+     * 初版（**方案 A**）用固定半径各向同性球面 KD-Tree 匹配时存在两难：半径取 `0.22 m` 时，6–11 m 处树干因双目深度存在约 `0.25–0.50 m` 径向漂移而严重漏匹配（例如 Frame 500 仅匹配 22 点）；若强行放大半径至 `0.60 m`，横向同步膨胀导致树根地面与邻近灌木大面积串色。
+     * 改进为**两阶段射线感知匹配（方案 B）**：
        1. 沿相机光心到物体质心的单位视线向量 $\hat{\mathbf{r}}$ 构造各向异性搜索管（横向容差紧缩至 `0.14 m`，径向容差随距离自适应 `clip(0.09 * d, 0.30, 1.40)`），求得激光表面与视觉表面之间的中位径向偏差 $\Delta z$；
        2. 将视觉树干点云沿 $\hat{\mathbf{r}}$ 平移 $\Delta z$ 贴合到激光表面，再执行 **`0.16 m` 紧致各向同性 KD-Tree 匹配**。
-     * 通过 `scripts/verify_m2_trunk_matching.py` 在 4 帧（Frame 10 / 200 / 500 / 800）上定量对比，树干召回点数提升 **2×–18×**，且无地面/背景串色。
+     * 通过 `scripts/verify_m2_trunk_matching.py`（支持 `--mode {radial,isotropic}` 及 `.pcd`/`.ply` 双格式导出）在 4 帧（Frame 10 / 200 / 500 / 800）上完成方案 A（`0.22 m`、`0.60 m`）与方案 B（`0.16 m`）消融对比，树干召回点数较 `0.22 m` 提升 **2×–18×**，且彻底避免 `0.60 m` 的地面/背景串色。
 
 5. **一键 `roslaunch` 集成与 RViz 实时建图+统一赋色调试（实验 4）**
    * 编写实时 ROS1 节点 `src/FAST_LIO/scripts/semantic_trunk_node.py`、一键启动文件 `src/FAST_LIO/launch/mapping_botanic_semantic.launch` 及预配置 RViz 视图 `src/FAST_LIO/rviz_cfg/botanic_semantic.rviz`。
@@ -55,10 +55,10 @@
 | `src/FAST_LIO/rviz_cfg/botanic_semantic.rviz` | 预配置 RViz 界面（含 2D 分割图像窗 + 3D 实时建图 + 统一亮绿色树干点云，全 `Decay Time: 0`） |
 | `config/tree_trunk_pe.pt` | 3.2 KB 离线提取的多视角树干 SAVPE 视觉提示向量（通过 `.gitignore` 白名单入库） |
 | `scripts/test_yoloe_vp.py` | 树干多视角 SAVPE 视觉提示向量生成与 4 帧分割基准脚本 |
-| `scripts/verify_m2_trunk_matching.py` | 离线 4 帧端到端验证脚本（输出 2D/3D 对比图与 3D 赋色 PLY） |
+| `scripts/verify_m2_trunk_matching.py` | 离线 4 帧端到端验证与消融对比脚本（支持 `--mode {radial,isotropic}`，输出对比图与 `.pcd`/`.ply` 3D 赋色点云） |
 | `docs/M2_experiment_guide.md` | 本文档（M2 实验操作、观察与后续规划指南） |
 | `docs/M2_experiment_results.md` | M2 实验结果展示与结论报告 |
-| `docs/assets/m2/*.jpg` | 结果报告引用的 5 张核心可视化图（共 2.1 MB） |
+| `docs/assets/m2/*.jpg` | 结果报告引用的 6 张核心可视化图（含方案 A/B 消融对比总图，共 3.1 MB） |
 
 ### 2. 本地大体积模型与中间验证产物（已由 `.gitignore` 忽略，不入 Git）
 
@@ -67,8 +67,11 @@
 | `third_party/weights/yoloe-11s-seg.pt` | 27 MB | YOLOE-11s-seg 零样本实例分割权重（运行时必须存在） |
 | `datasets/1018_00_stereo_work/lidar_cache/` | 4 个 `.npy` | Frame 10/200/500/800 预提取的 Livox 原始点云缓存（供离线快速调参） |
 | `datasets/1018_00_stereo_work/seg_bench/grid_yoloe11s_imgsz960_clean.jpg` | 756 KB | 4 帧树干实例分割四宫格质检图 |
-| `datasets/1018_00_stereo_work/m2_verify/m2_panel_*.jpg` | 4 张 JPG | Frame 10/200/500/800 左右对比图（左：2D 分割 \| 右：匹配上的 3D 激光树干反投影） |
-| `datasets/1018_00_stereo_work/m2_verify/m2_matched_*.ply` | 4 个 PLY（~0.9 MB/个） | Frame 10/200/500/800 单帧跨模态匹配 3D 点云（灰背景 LiDAR + 彩色匹配树干 LiDAR） |
+| `datasets/1018_00_stereo_work/m2_verify/m2_panel_*.jpg` | 4 张 JPG | 方案 B（射线对齐 `0.16 m`）4 帧左右对比图（左：2D 分割 \| 右：匹配上的 3D 激光树干反投影） |
+| `datasets/1018_00_stereo_work/m2_verify/m2_matched_*.{pcd,ply}` | 各 4 个（~0.9 MB/个） | 方案 B 单帧跨模态匹配 3D 点云（灰背景 LiDAR + 彩色匹配树干；`.pcd` 供 `pcl_viewer`、`.ply` 供 Open3D） |
+| `datasets/1018_00_stereo_work/m2_verify_iso022/` | 4 张 JPG + 4 组 `.pcd/.ply` | 方案 A（各向同性固定球 `r=0.22 m`）消融产物（展示 6–11 m 漏配/断裂现象） |
+| `datasets/1018_00_stereo_work/m2_verify_iso060/` | 4 张 JPG + 4 组 `.pcd/.ply` | 方案 A（各向同性放大球 `r=0.60 m`）消融产物（展示树根地面与邻物串色现象） |
+| `datasets/1018_00_stereo_work/m2_verify_ablation/ablation_*.jpg` | 4 张高清 JPG | 单帧 4 列消融对比图（`2D Seg` \| `Plan A 0.22m` \| `Plan A 0.60m` \| `Plan B 0.16m`） |
 
 ---
 
@@ -102,32 +105,45 @@ rosbag play datasets/1018_00_VLIO_rgbd.bag -s 15
   roslaunch fast_lio mapping_botanic_semantic.launch trunk_color_rgb:=255,70,30 conf:=0.08 max_depth:=14.0
   ```
 
-### 2. 离线查看单帧 3D 赋色匹配点云（`m2_matched_000010.ply` 等）
+### 2. 离线查看单帧 3D 赋色匹配点云（`.pcd` / `.ply`）
 
-#### 方法 A：Open3D 交互查看（推荐）
+#### 方法 A：系统自带 `pcl_viewer`（推荐，直接打开 `.pcd`，无需切换 Conda 环境）
+```bash
+# 查看方案 B（射线对齐 0.16m）3D 匹配效果
+pcl_viewer datasets/1018_00_stereo_work/m2_verify/m2_matched_000500.pcd
+
+# 对比查看方案 A（0.22m 漏配 vs 0.60m 地面串色）
+pcl_viewer datasets/1018_00_stereo_work/m2_verify_iso022/m2_matched_000500.pcd
+pcl_viewer datasets/1018_00_stereo_work/m2_verify_iso060/m2_matched_000500.pcd
+```
+（按 `5` 切换 RGB 彩色显示，按 `+/-` 调点尺寸，按 `r` 重置视角，按 `q` 退出。）
+
+#### 方法 B：Open3D 交互查看（支持 `.ply` 与 `.pcd`，注意需在工作空间根目录执行）
 ```bash
 conda activate foundation_stereo
 python -c "import open3d as o3d; pcd = o3d.io.read_point_cloud('datasets/1018_00_stereo_work/m2_verify/m2_matched_000010.ply'); o3d.visualization.draw_geometries([pcd], window_name='M2 Matched Colored LiDAR Trunks')"
 ```
 
-#### 方法 B：系统自带 `pcl_viewer`
+### 3. 查看离线 2D/3D 匹配对比图、消融对比图或重新评测其他参数
 ```bash
-pcl_viewer datasets/1018_00_stereo_work/m2_verify/m2_matched_000010.ply
-```
-（按 `5` 确认 RGB 彩色显示，按 `+/-` 调点尺寸，按 `r` 重置视角，按 `q` 退出。）
-
-### 3. 查看离线 2D/3D 匹配对比图或重新评测其他参数
-```bash
-# 查看 4 帧分割图与 3D 激光匹配对比图
+# 查看 4 帧分割图、3D 激光匹配对比图与方案 A/B 消融对比图
 eog datasets/1018_00_stereo_work/seg_bench/grid_yoloe11s_imgsz960_clean.jpg
 eog datasets/1018_00_stereo_work/m2_verify/m2_panel_*.jpg
+eog docs/assets/m2/m2_ablation_comparison.jpg
 
-# 如需测试不同 conf 或 match_radius 对 4 帧离线匹配的影响：
+# 如需测试方案 A（各向同性固定球）或方案 B（射线感知对齐）在不同半径下的效果：
 /home/fxq/anaconda3/envs/foundation_stereo/bin/python scripts/verify_m2_trunk_matching.py \
   --lidar_cache_dir datasets/1018_00_stereo_work/lidar_cache \
   --model_path third_party/weights/yoloe-11s-seg.pt \
   --pe_path config/tree_trunk_pe.pt \
-  --conf 0.10 --imgsz 960 --match_radius 0.16
+  --mode radial --match_radius 0.16 --out_dir datasets/1018_00_stereo_work/m2_verify
+
+# 复现方案 A（各向同性 r=0.22m / r=0.60m）：
+/home/fxq/anaconda3/envs/foundation_stereo/bin/python scripts/verify_m2_trunk_matching.py \
+  --lidar_cache_dir datasets/1018_00_stereo_work/lidar_cache \
+  --model_path third_party/weights/yoloe-11s-seg.pt \
+  --pe_path config/tree_trunk_pe.pt \
+  --mode isotropic --match_radius 0.22 --out_dir datasets/1018_00_stereo_work/m2_verify_iso022
 ```
 
 ### 4. 如需重新生成树干提示向量（例如更换场景/新树种）

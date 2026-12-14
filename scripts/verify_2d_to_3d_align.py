@@ -19,6 +19,39 @@ import rosbag
 from scipy.spatial import cKDTree
 
 
+def save_pcd(path, pts, colors_rgb):
+    """Save XYZRGB point cloud in standard PCL binary .pcd (VERSION 0.7) for pcl_viewer."""
+    n = len(pts)
+    header = (
+        "# .PCD v0.7 - Point Cloud Data file format\n"
+        "VERSION 0.7\n"
+        "FIELDS x y z rgb\n"
+        "SIZE 4 4 4 4\n"
+        "TYPE F F F F\n"
+        "COUNT 1 1 1 1\n"
+        f"WIDTH {n}\n"
+        "HEIGHT 1\n"
+        "VIEWPOINT 0 0 0 1 0 0 0\n"
+        f"POINTS {n}\n"
+        "DATA binary\n"
+    )
+    r = colors_rgb[:, 0].astype(np.uint32)
+    g = colors_rgb[:, 1].astype(np.uint32)
+    b = colors_rgb[:, 2].astype(np.uint32)
+    rgb_u32 = (r << 16) | (g << 8) | b
+    rgb_f32 = rgb_u32.view(np.float32)
+
+    dtype = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("rgb", "<f4")])
+    data = np.empty(n, dtype=dtype)
+    data["x"] = pts[:, 0].astype(np.float32)
+    data["y"] = pts[:, 1].astype(np.float32)
+    data["z"] = pts[:, 2].astype(np.float32)
+    data["rgb"] = rgb_f32
+    with open(path, "wb") as f:
+        f.write(header.encode("ascii"))
+        data.tofile(f)
+
+
 def save_ply(path, pts, colors_rgb):
     n = len(pts)
     header = (
@@ -152,6 +185,7 @@ def evaluate_frame(bag_path, meta, work_dir, frame_idx, window_s=0.10, save_ply_
         fused_pts = np.vstack([pts_l_fs, lidar_near])
         fused_rgb = np.vstack([rgb_fs, lidar_rgb])
         save_ply(os.path.join(out_dir, f"fused_{stem}.ply"), fused_pts, fused_rgb)
+        save_pcd(os.path.join(out_dir, f"fused_{stem}.pcd"), fused_pts, fused_rgb)
 
 
 def main():

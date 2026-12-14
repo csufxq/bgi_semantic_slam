@@ -47,7 +47,7 @@
 | `scripts/run_foundation_stereo_batch.py` | FoundationStereo 批量 GPU 推理脚本（在 `foundation_stereo` 环境中运行） |
 | `scripts/pack_rgbd_bag.py` | 原样保留原始 topic 并注入 RGB-D topic，生成增强 bag |
 | `scripts/verify_extrinsic_overlay.py` | Livox 点云反投影到校正图像的外参核查脚本 |
-| `scripts/verify_2d_to_3d_align.py` | 2D 深度 → 3D 点云与 Livox 激光点云定量对比、诊断图与融合 PLY 生成脚本 |
+| `scripts/verify_2d_to_3d_align.py` | 2D 深度 → 3D 点云与 Livox 激光点云定量对比、诊断图与融合 `.pcd`/`.ply` 生成脚本 |
 | `scripts/rgbd_lidar_align_node.py` | 实时 ROS1 节点：订阅 FAST-LIO2 `/Odometry` 与 RGB-D，发布世界系 `/rgbd_cloud_world` |
 | `docs/M1_experiment_guide.md` | 本文档（实验操作与产物核查指南） |
 | `docs/M1_experiment_results.md` | M1 实验结果展示与结论报告 |
@@ -66,7 +66,7 @@
 | `datasets/1018_00_stereo_work/lidar_overlay_000010.png` | 1.3 MB | Frame 10 Livox 原始点云投影到校正左图的外参验证图 |
 | `datasets/1018_00_stereo_work/vis/` | 12 张 PNG | 每隔 100 帧保存的“左图 + 视差伪彩”质检图（含 `000010_vis.png`） |
 | `datasets/1018_00_stereo_work/align_verify/verify_*.png` | 4 张 PNG | Frame 10/200/500/800 三联诊断图（左图 \| 深度伪彩 \| 误差散点叠加） |
-| `datasets/1018_00_stereo_work/align_verify/fused_*.ply` | 4 个 PLY（约 2.3 MB/个） | Frame 10/200/500/800 融合 3D 点云（**真彩色 = FoundationStereo 2D→3D 点云，纯红色 = Livox 激光点云**） |
+| `datasets/1018_00_stereo_work/align_verify/fused_*.{pcd,ply}` | 各 4 个（约 2.3 MB/个） | Frame 10/200/500/800 融合 3D 点云（**真彩色 = FoundationStereo 2D→3D 点云，纯红色 = Livox 激光点云**；`.pcd` 供 `pcl_viewer`、`.ply` 供 Open3D） |
 | `third_party/BotanicGarden/` | 518 MB | BotanicGarden 官方仓库（标定与配置来源） |
 | `third_party/FoundationStereo/` | 790 MB | FoundationStereo 源码 + `pretrained_models/11-33-40/model_best_bp2.pth` |
 
@@ -78,9 +78,9 @@
 
 以下所有命令均默认在工作空间根目录 `/home/fxq/bgi_slam_ws` 下执行。
 
-### 1. 查看融合 3D 点云（如 `fused_000010.ply`）
+### 1. 查看融合 3D 点云（如 `fused_000010.pcd` / `.ply`）
 
-每个 `fused_XXXXXX.ply` 文件都位于 **Livox 雷达坐标系**（X 向前、Y 向左、Z 向上）下，包含两类点：
+每个 `fused_XXXXXX.{pcd,ply}` 文件都位于 **Livox 雷达坐标系**（X 向前、Y 向左、Z 向上）下，包含两类点：
 * **真实 RGB 颜色点**：由 FoundationStereo 深度图经 `2D → 3D` 反投影并乘 $T_{\text{livox}}^{C_{\text{rect}}}$ 变换过来的点云（保留 0.5–25 m）；
 * **纯红色点 `(255, 30, 30)`**：同一时刻（$\pm 0.10\text{ s}$）的 Livox 原始激光扫描点云（20 m 内）。
 
@@ -96,16 +96,16 @@ python -c "import open3d as o3d; pcd = o3d.io.read_point_cloud('datasets/1018_00
   * 按 `+` / `-` 键：放大/缩小点云尺寸（建议按 1–2 次 `-` 观察树干横截面贴合度）；
   * 按 `H` 键：在终端打印全部快捷键；按 `Q` / `Esc`：退出。
 
-#### 方法 B：使用系统自带 `pcl_viewer`（无需切换 Conda 环境）
+#### 方法 B：使用系统自带 `pcl_viewer`（无需切换 Conda 环境，需打开 `.pcd` 格式）
 ```bash
-pcl_viewer datasets/1018_00_stereo_work/align_verify/fused_000010.ply
+pcl_viewer datasets/1018_00_stereo_work/align_verify/fused_000010.pcd
 ```
 * **常用操作**：
   * 按数字键 **`5`**（或确认默认即为 RGB 模式）确保按真实颜色显示；
   * 按 **`+` / `-`** 调整点的大小；按 **`r`** 重置相机视角；按 **`q`** 退出。
 
 #### 方法 C：查看其他抽检帧或任意指定帧
-已有现成文件：`fused_000010.ply`、`fused_000200.ply`、`fused_000500.ply`、`fused_000800.ply`。如果想额外生成任意帧（例如第 350 帧、第 650 帧）的融合点云和误差统计，直接运行：
+已有现成文件：`fused_000010.{pcd,ply}`、`fused_000200.{pcd,ply}`、`fused_000500.{pcd,ply}`、`fused_000800.{pcd,ply}`。如果想额外生成任意帧（例如第 350 帧、第 650 帧）的融合点云和误差统计，直接运行：
 ```bash
 python3 scripts/verify_2d_to_3d_align.py \
   --bag datasets/1018_00_VLIO.bag \

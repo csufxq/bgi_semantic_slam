@@ -46,7 +46,10 @@
 | 文件路径 | 作用说明 |
 | :--- | :--- |
 | `src/FAST_LIO/scripts/pose_graph_opt.py` | **M4 核心库**：`SE(3)` 李代数群工具、稀疏 LM+Huber 位姿图优化器、流式语义闭环建边、地标闭环合并与时序感知点云形变 |
-| `scripts/run_m4_pgo_and_eval.py` | **M4 完整评测脚本**：5 组系统级消融、官方 Leica GT 与 RA-L'24 Table III 对比、地图反哺重建及 3 张高清图生成 |
+| `src/FAST_LIO/scripts/semantic_trunk_node.py` | **M4.5 在线升级**：接入独立后台闭环/PGO 线程、`/semantic/raw_path` & `/semantic/opt_path` & `/semantic/loop_markers` 实时刷新、`/semantic/optimize_map` 服务及退出自动保存优化地图 |
+| `src/FAST_LIO/launch/mapping_botanic_semantic.launch` | **M4.5 启动参数**：新增 `enable_loop_closure:=true`、`loop_check_interval_m:=2.5`、`loop_min_travel_gap_m:=30.0` |
+| `src/FAST_LIO/rviz_cfg/botanic_semantic.rviz` | **M4.5 可视化预配置**：新增红/绿双轨迹对比与青色闭环连线/横幅显示图层 |
+| `scripts/run_m4_pgo_and_eval.py` | **M4 离线评测脚本**：5 组系统级消融、官方 Leica GT 与 RA-L'24 Table III 对比、地图反哺重建及 3 张高清图生成 |
 | `docs/M4_experiment_guide.md` | 本文档（M4 实验操作、复现命令、点云查看与后续拓展指南） |
 | `docs/M4_experiment_results.md` | M4 实验结果展示与全项目总结报告（含官方真值 SOTA 排名表、消融表、建图反哺量化表与 3 张高清图） |
 | `docs/assets/m4/m4_trajectory_vs_leica_gt.png` | BEV 俯视轨迹 + Z 轴高程漂移对比官方 Leica GT（229 KB） |
@@ -133,8 +136,25 @@ print('Max Jacobian diff:', np.max(np.abs(Ji - Ji_n)), np.max(np.abs(Jj - Jj_n))
 
 ---
 
-## 五、可选后续拓展（M4.5）
+## 五、M4.5 在线实时语义闭环与 RViz 实机操作（已集成）
 
-当前 `pose_graph_opt.py` 与 `semantic_reloc.py` 均为纯 Python/SciPy 模块，后续如需在 `roslaunch fast_lio mapping_botanic_semantic.launch` 实时运行过程中自动触发后台闭环优化，可直接：
-1. 在 `semantic_trunk_node.py` 中新增 `/semantic/optimize_map` 服务（或退出时自动调用 `detect_semantic_loop_edges` + `optimize_pose_graph_se3`）；
-2. 将优化后的轨迹（`nav_msgs/Path`）、42 棵合并地标（`/semantic/trunk_markers`）与无重影全局点云（`/semantic/bg_map`、`/semantic/matched_map`）即时回推至 RViz 刷新显示。
+M4.5 已将 `semantic_reloc.py` + `pose_graph_opt.py` 直接集成至实时 ROS1 节点 [semantic_trunk_node.py](../src/FAST_LIO/scripts/semantic_trunk_node.py)，实现**“一键运行、边建图边自动语义闭环与无重影刷新”**：
+
+### 1. 在线后台闭环机制（零阻塞前端）
+* **独立低优先级线程 `loop_closure_loop`**：每累计行驶 `2.5 m`（且总行程 `> 35 m`）从最近 `22 m` 尾部关键帧构建完整 `15 m` 局部子图，以 `Ours C (Pos + D + PCA)` 检索早于当前 `30 m` 以上的历史树干库；
+* **零误触发双重护栏**：要求自动在线触发至少命中 **$\ge 4$ 棵共视树干内点**，且隐含漂移不超过物理里程计合理上界 $\max(6.5\text{ m},\ 0.12\Delta s)$（全轨迹流式回放 0 次中段误触发）；
+* **即时 RViz 刷新与平滑衔接**：闭环 PGO 收敛后立刻刷新 `/semantic/opt_path`（绿线）、`/semantic/loop_markers`（青色连线与节点球）、`/semantic/bg_map` & `/semantic/matched_map`（消除双层地面后的无重影点云）与 `/semantic/trunk_markers`（闭环合并树干自动高亮为青绿色 `[LC]`），后续新到达的帧自动叠加尾端刚体校正 $T_{\text{tail}} = T_{\text{opt},N-1}(T_{\text{raw},N-1})^{-1}$ 保持流畅。
+
+### 2. 一键启动在线实时语义闭环 SLAM + RViz 演示
+```bash
+# 终端 1：一键拉起 FAST-LIO2 + 在线树干分割/几何/自动语义闭环 PGO + RViz
+cd /home/fxq/bgi_slam_ws
+source /opt/ros/noetic/setup.bash && source devel/setup.bash
+roslaunch fast_lio mapping_botanic_semantic.launch
+
+# 终端 2：播放全段 RGB-D bag（绕回起点时可在 RViz 实时观察红/绿轨迹拉合、青色闭环线与点云/树干重影瞬间消除）
+cd /home/fxq/bgi_slam_ws
+source /opt/ros/noetic/setup.bash
+rosbag play datasets/1018_00_VLIO_rgbd.bag -s 15
+```
+* **手动触发全图优化 / 保存**：运行中可随时调用 `rosservice call /semantic/optimize_map` 或 `rosservice call /semantic/save_map`；按 `Ctrl+C` 退出时自动同步保存原始 M3 文件与优化后的 `*_opt_trajectory.tum`、`*_opt_landmarks.json`、`*_opt_full_map.pcd`、`*_opt_trunks_only.pcd`。

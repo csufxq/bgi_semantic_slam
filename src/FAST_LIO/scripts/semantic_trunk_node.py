@@ -8,10 +8,13 @@ Launched directly alongside FAST-LIO2 via:
 
 Publishes (all in `camera_init` with Decay Time = 0 in RViz):
   - /semantic/seg_image          (sensor_msgs/Image, bgr8)             -> Real-time 2D tree trunk seg + skeleton
-  - /semantic/bg_map             (sensor_msgs/PointCloud2, RGB8)       -> Real-time accumulated 3D FAST-LIO2 map
-  - /semantic/matched_map        (sensor_msgs/PointCloud2, RGB8)       -> Real-time accumulated 3D tree trunks
+  - /semantic/bg_map             (sensor_msgs/PointCloud2, RGB8)       -> Real-time accumulated 3D FAST-LIO2 map (auto-deformed after PGO)
+  - /semantic/matched_map        (sensor_msgs/PointCloud2, RGB8)       -> Real-time accumulated 3D tree trunks (auto-deformed after PGO)
   - /semantic/matched_cloud      (sensor_msgs/PointCloud2, RGB8)       -> Current-frame matched 3D tree trunks
   - /semantic/trunk_markers      (visualization_msgs/MarkerArray)      -> 3D fitted cylinders, PCA axes, DBH & labels
+  - /semantic/raw_path           (nav_msgs/Path)                       -> Raw FAST-LIO2 odometry trajectory
+  - /semantic/opt_path           (nav_msgs/Path)                       -> Online PGO loop-closed trajectory (M4.5)
+  - /semantic/loop_markers       (visualization_msgs/MarkerArray)      -> Detected semantic loop-closure edges (M4.5)
   - /semantic/object_rgbd_cloud  (sensor_msgs/PointCloud2, RGB8)       -> Camera 2D->3D trunk cloud (debug)
 """
 
@@ -44,8 +47,8 @@ from ultralytics import YOLOE
 
 import message_filters
 import rospy
-from geometry_msgs.msg import Point
-from nav_msgs.msg import Odometry
+from geometry_msgs.msg import Point, PoseStamped
+from nav_msgs.msg import Odometry, Path as NavPath
 from sensor_msgs.msg import Image, PointCloud2, PointField
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -55,7 +58,16 @@ except ImportError:
     Trigger = None
     TriggerResponse = None
 
-from semantic_map import SemanticMapRecorder
+from pose_graph_opt import (
+    PGOConfig,
+    deform_point_cloud_by_keyframes,
+    detect_semantic_loop_edges,
+    optimize_pose_graph_se3,
+    rebuild_global_landmarks_after_pgo,
+    se3_inv,
+)
+from semantic_map import SemanticMapRecorder, build_local_submaps, rot_to_quat
+from semantic_reloc import RelocConfig, SemanticTreeRelocalizer
 from trunk_geometry import (
     Trunk3DTracker,
     TrunkGeomConfig,
@@ -319,6 +331,9 @@ class SemanticTrunkNode:
         self.min_matched_pts = int(rospy.get_param("~min_matched_pts", 15))
         self.fallback_rgbd = bool(rospy.get_param("~fallback_rgbd", True))
         self.enable_geometry = bool(rospy.get_param("~enable_geometry", True))
+        self.enable_loop_closure = bool(rospy.get_param("~enable_loop_closure", True))
+        self.loop_check_interval_m = float(rospy.get_param("~loop_check_interval_m", 2.5))
+        self.loop_min_travel_gap_m = float(rospy.get_param("~loop_min_travel_gap_m", 30.0))
         self.save_map_on_exit = bool(rospy.get_param("~save_map_on_exit", True))
         self.save_map_dir = str(rospy.get_param("~save_map_dir", "")).strip()
         self.save_map_prefix = str(rospy.get_param("~save_map_prefix", "semantic")).strip() or "semantic"
@@ -340,6 +355,26 @@ class SemanticTrunkNode:
         self.map_recorder = SemanticMapRecorder(frame_id="camera_init")
         self.map_lock = threading.Lock()
         self.prune_weak_on_save = bool(rospy.get_param("~prune_weak_on_save", False))
+
+        # M4.5 Online Semantic Loop Closure & Async PGO state
+        self.reloc_cfg = RelocConfig()
+        self.pgo_cfg = PGOConfig()
+        self.pgo_lock = threading.Lock()
+        self.loop_event = threading.Event()
+        self._loop_force_full = False
+        self._last_loop_check_travel = 0.0
+        self.online_loop_edges = []
+        self.opt_poses = None
+        self.opt_landmarks = None
+        self.opt_merged_pairs = []
+        self.opt_bg_pts = None
+        self.opt_trunk_pts = None
+        self._opt_bg_raw_len = 0
+        self._opt_trunk_raw_len = 0
+        self.opt_n_kfs = 0
+        self.T_opt_raw_tail = np.eye(4, dtype=np.float64)
+        self.last_pgo_stats = {}
+        self._frame_counter = 0
 
         rospy.loginfo(f"[semantic_trunk] Loading calibration from {self.calib_yaml}")
         self.T_imu_crect, self.K = load_calib_matrices(self.calib_yaml)
@@ -386,6 +421,9 @@ class SemanticTrunkNode:
         self.pub_matched_map = rospy.Publisher("/semantic/matched_map", PointCloud2, queue_size=1, latch=True)
         self.pub_obj_rgbd = rospy.Publisher("/semantic/object_rgbd_cloud", PointCloud2, queue_size=2)
         self.pub_markers = rospy.Publisher("/semantic/trunk_markers", MarkerArray, queue_size=1, latch=True)
+        self.pub_raw_path = rospy.Publisher("/semantic/raw_path", NavPath, queue_size=1, latch=True)
+        self.pub_opt_path = rospy.Publisher("/semantic/opt_path", NavPath, queue_size=1, latch=True)
+        self.pub_loop_markers = rospy.Publisher("/semantic/loop_markers", MarkerArray, queue_size=1, latch=True)
 
         # Subscribers
         rospy.Subscriber("/Odometry", Odometry, self.odom_cb, queue_size=100)
@@ -398,15 +436,322 @@ class SemanticTrunkNode:
 
         if Trigger is not None:
             self.srv_save_map = rospy.Service("/semantic/save_map", Trigger, self.handle_save_map)
+            self.srv_optimize_map = rospy.Service("/semantic/optimize_map", Trigger, self.handle_optimize_map)
 
         rospy.on_shutdown(self.on_shutdown)
 
         self.worker = threading.Thread(target=self.process_loop, daemon=True)
         self.worker.start()
+        if self.enable_geometry and self.enable_loop_closure:
+            self.loop_worker = threading.Thread(target=self.loop_closure_loop, daemon=True)
+            self.loop_worker.start()
         rospy.loginfo(
-            f"[semantic_trunk] Node ready. save_map_on_exit={self.save_map_on_exit}, "
-            f"save_map_dir='{self.save_map_dir}', prefix='{self.save_map_prefix}'"
+            f"[semantic_trunk] Node ready. enable_loop_closure={self.enable_loop_closure}, "
+            f"save_map_on_exit={self.save_map_on_exit}, save_map_dir='{self.save_map_dir}', prefix='{self.save_map_prefix}'"
         )
+
+    @staticmethod
+    def _build_nav_path(poses, stamp):
+        path = NavPath()
+        path.header.frame_id = "camera_init"
+        path.header.stamp = stamp
+        for T in poses:
+            ps = PoseStamped()
+            ps.header.frame_id = "camera_init"
+            ps.header.stamp = stamp
+            ps.pose.position.x = float(T[0, 3])
+            ps.pose.position.y = float(T[1, 3])
+            ps.pose.position.z = float(T[2, 3])
+            qx, qy, qz, qw = rot_to_quat(T[:3, :3])
+            ps.pose.orientation.x = qx
+            ps.pose.orientation.y = qy
+            ps.pose.orientation.z = qz
+            ps.pose.orientation.w = qw
+            path.poses.append(ps)
+        return path
+
+    @staticmethod
+    def _build_loop_markers(opt_poses, loop_edges, n_merged, stamp):
+        ma = MarkerArray()
+        del_m = Marker()
+        del_m.header.frame_id = "camera_init"
+        del_m.header.stamp = stamp
+        del_m.action = Marker.DELETEALL
+        ma.markers.append(del_m)
+
+        if not loop_edges or opt_poses is None:
+            return ma
+
+        # Cyan lines connecting loop-closed keyframe pairs (elevated slightly for visibility)
+        lines = Marker()
+        lines.header.frame_id = "camera_init"
+        lines.header.stamp = stamp
+        lines.ns = "loop_edges"
+        lines.id = 0
+        lines.type = Marker.LINE_LIST
+        lines.action = Marker.ADD
+        lines.pose.orientation.w = 1.0
+        lines.scale.x = 0.12
+        lines.color.r = 0.0
+        lines.color.g = 0.95
+        lines.color.b = 1.0
+        lines.color.a = 0.95
+
+        nodes = Marker()
+        nodes.header.frame_id = "camera_init"
+        nodes.header.stamp = stamp
+        nodes.ns = "loop_nodes"
+        nodes.id = 1
+        nodes.type = Marker.SPHERE_LIST
+        nodes.action = Marker.ADD
+        nodes.pose.orientation.w = 1.0
+        nodes.scale.x = 0.35
+        nodes.scale.y = 0.35
+        nodes.scale.z = 0.35
+        nodes.color.r = 0.0
+        nodes.color.g = 0.95
+        nodes.color.b = 1.0
+        nodes.color.a = 1.0
+
+        n_p = len(opt_poses)
+        for le in loop_edges:
+            i, j = int(le["i"]), int(le["j"])
+            if i >= n_p or j >= n_p:
+                continue
+            pi = opt_poses[i][:3, 3]
+            pj = opt_poses[j][:3, 3]
+            p_a = Point(x=float(pi[0]), y=float(pi[1]), z=float(pi[2]) + 0.35)
+            p_b = Point(x=float(pj[0]), y=float(pj[1]), z=float(pj[2]) + 0.35)
+            lines.points.append(p_a)
+            lines.points.append(p_b)
+            nodes.points.append(p_a)
+            nodes.points.append(p_b)
+
+        ma.markers.append(lines)
+        ma.markers.append(nodes)
+
+        # Floating status badge at latest loop node
+        last_j = min(int(loop_edges[-1]["j"]), n_p - 1)
+        pj = opt_poses[last_j][:3, 3]
+        txt = Marker()
+        txt.header.frame_id = "camera_init"
+        txt.header.stamp = stamp
+        txt.ns = "loop_banner"
+        txt.id = 2
+        txt.type = Marker.TEXT_VIEW_FACING
+        txt.action = Marker.ADD
+        txt.pose.position.x = float(pj[0])
+        txt.pose.position.y = float(pj[1])
+        txt.pose.position.z = float(pj[2]) + 2.8
+        txt.pose.orientation.w = 1.0
+        txt.scale.z = 0.55
+        txt.color.r = 0.0
+        txt.color.g = 1.0
+        txt.color.b = 1.0
+        txt.color.a = 1.0
+        txt.text = f"LOOP CLOSED! ({len(loop_edges)} edges | {n_merged} trunks merged)"
+        ma.markers.append(txt)
+        return ma
+
+    def _run_online_loop_and_pgo(self, force_full=False):
+        """M4.5: Run semantic loop detection (Ours C: Pos+D+PCA) + sparse SE(3) PGO on a clean snapshot."""
+        with self.tracker_lock:
+            with self.map_lock:
+                payload = self.map_recorder.build_map_payload(
+                    self.tracker,
+                    self.T_imu_crect,
+                    self.K,
+                    self._summarize_timings(),
+                    prune_weak=False,
+                )
+
+        keyframes = payload["keyframes"]
+        landmarks = payload["landmarks"]
+        if len(keyframes) < 20 or len(landmarks) < 6:
+            return False, "Not enough keyframes/landmarks yet."
+
+        raw_poses = [np.asarray(kf["T_w_imu"], dtype=np.float64) for kf in keyframes]
+        n_kf = len(keyframes)
+
+        if force_full:
+            edges, _ = detect_semantic_loop_edges(
+                payload,
+                SemanticTreeRelocalizer,
+                self.reloc_cfg,
+                build_local_submaps,
+                mode="pos_diam_pca",
+                min_travel_gap_m=self.loop_min_travel_gap_m,
+                window_travel_m=15.0,
+                stride_kf=5,
+                min_edge_spacing_kf=15,
+            )
+            if not edges:
+                return False, "No semantic loop closures detected yet."
+            new_edges = edges
+        else:
+            # Fast incremental tail check (~4-8 ms): only query submaps near the newest keyframe
+            cur_travel = float(keyframes[-1]["travel_m"])
+            if cur_travel < self.loop_min_travel_gap_m + 5.0:
+                return False, "Below min loop travel gap."
+            hist_lms = [
+                l for l in landmarks
+                if l.get("last_travel_m") is not None
+                and float(l["last_travel_m"]) <= cur_travel - self.loop_min_travel_gap_m
+            ]
+            if len(hist_lms) < 3:
+                return False, "Not enough historical landmarks."
+
+            # Build properly populated 15m tail local submaps (slice last ~22m of travel so
+            # anchor submaps have full tree context, avoiding truncated 3-tree false coincidences)
+            tail_start = n_kf - 1
+            while tail_start > 0 and (cur_travel - float(keyframes[tail_start]["travel_m"])) < 22.0:
+                tail_start -= 1
+            tail_kfs = keyframes[tail_start:]
+            tail_submaps = build_local_submaps(
+                {"keyframes": tail_kfs},
+                window_travel_m=15.0,
+                min_landmarks=4,
+                stride_kf=5,
+            )
+            # Only evaluate submaps near the newest anchor whose window is well-populated
+            tail_submaps = [s for s in tail_submaps if (cur_travel - s["travel_m"]) <= 10.0 and len(s["trunks"]) >= 4]
+            if not tail_submaps:
+                return False, "No well-populated tail submaps yet."
+
+            reloc = SemanticTreeRelocalizer(hist_lms, self.reloc_cfg)
+            lm_by_id = {int(l["id"]): l for l in landmarks}
+            kf_idx_by_id = {int(kf["kf_id"]): idx for idx, kf in enumerate(keyframes)}
+
+            with self.pgo_lock:
+                existing = list(self.online_loop_edges)
+
+            added_any = False
+            for s in tail_submaps:
+                j_idx = kf_idx_by_id.get(int(s["anchor_kf_id"]))
+                if j_idx is None:
+                    continue
+                if any(abs(j_idx - e["j"]) < 15 for e in existing):
+                    continue
+                res = reloc.relocalize(s["trunks"], mode="pos_diam_pca")
+                if not res["success"] or int(res["n_inliers"]) < 4:
+                    continue
+
+                matched_prior_ids = [int(mid) for _, mid in res["matches"]]
+                matched_pairs = [
+                    (int(s["trunks"][qi]["gt_landmark_id"]), int(mid)) for qi, mid in res["matches"]
+                ]
+                kf_votes = {}
+                for mid in matched_prior_ids:
+                    for kid in lm_by_id[mid].get("kf_ids", []):
+                        kf_votes[int(kid)] = kf_votes.get(int(kid), 0) + 1
+                if not kf_votes:
+                    continue
+                max_v = max(kf_votes.values())
+                best_kfs = sorted(k for k, v in kf_votes.items() if v == max_v)
+                prior_kf_id = best_kfs[len(best_kfs) // 2]
+                i_idx = kf_idx_by_id.get(prior_kf_id)
+                if i_idx is None or j_idx - i_idx < 30:
+                    continue
+
+                T_w_i = raw_poses[i_idx]
+                T_map_j = np.asarray(res["T_map_query"], dtype=np.float64)
+                # Physical odometry-drift sanity bound: reject impossible >15% drift teleportation
+                travel_gap = abs(float(keyframes[j_idx]["travel_m"]) - float(keyframes[i_idx]["travel_m"]))
+                implied_drift = float(np.linalg.norm(T_map_j[:3, 3] - raw_poses[j_idx][:3, 3]))
+                if implied_drift > max(6.5, 0.12 * travel_gap):
+                    continue
+                Z_ij = se3_inv(T_w_i) @ T_map_j
+                existing.append(
+                    {
+                        "i": i_idx,
+                        "j": j_idx,
+                        "prior_kf_id": prior_kf_id,
+                        "revisit_kf_id": int(s["anchor_kf_id"]),
+                        "travel_i": float(keyframes[i_idx]["travel_m"]),
+                        "travel_j": float(keyframes[j_idx]["travel_m"]),
+                        "Z_ij": Z_ij,
+                        "n_inliers": int(res["n_inliers"]),
+                        "pos_rmse_m": float(res["pos_rmse_m"]),
+                        "score": float(res["score"]),
+                        "matched_pairs": matched_pairs,
+                    }
+                )
+                added_any = True
+
+            if not added_any:
+                return False, "No new loop closure edge on tail."
+            existing.sort(key=lambda e: e["j"])
+            new_edges = existing
+
+        # Solve sparse SE(3) Pose Graph Optimization (async in background thread -> zero frontend stall)
+        opt_poses, pgo_stats = optimize_pose_graph_se3(raw_poses, new_edges, self.pgo_cfg)
+        opt_landmarks, merged_pairs, _ = rebuild_global_landmarks_after_pgo(payload, opt_poses, new_edges)
+
+        with self.lidar_lock:
+            bg_raw = self.bg_map.points.copy()
+        with self.trunk_lock:
+            trunk_raw = self.trunk_map.points.copy()
+
+        opt_bg, _ = deform_point_cloud_by_keyframes(
+            bg_raw, raw_poses, opt_poses, landmarks=landmarks, keyframes=keyframes, is_trunk_cloud=False
+        )
+        opt_trunk, _ = deform_point_cloud_by_keyframes(
+            trunk_raw, raw_poses, opt_poses, landmarks=landmarks, keyframes=keyframes, is_trunk_cloud=True
+        )
+        T_tail = opt_poses[-1] @ se3_inv(raw_poses[-1])
+
+        with self.pgo_lock:
+            self.online_loop_edges = new_edges
+            self.opt_poses = opt_poses
+            self.opt_landmarks = opt_landmarks
+            self.opt_merged_pairs = merged_pairs
+            self.opt_bg_pts = opt_bg.astype(np.float32)
+            self.opt_trunk_pts = opt_trunk.astype(np.float32)
+            self._opt_bg_raw_len = len(bg_raw)
+            self._opt_trunk_raw_len = len(trunk_raw)
+            self.opt_n_kfs = len(opt_poses)
+            self.T_opt_raw_tail = T_tail
+            self.last_pgo_stats = pgo_stats
+
+        # Immediately refresh RViz topics!
+        stamp = rospy.Time.from_sec(float(keyframes[-1]["stamp"]))
+        self.pub_opt_path.publish(self._build_nav_path(opt_poses, stamp))
+        self.pub_loop_markers.publish(self._build_loop_markers(opt_poses, new_edges, len(merged_pairs), stamp))
+        if len(opt_bg) > 0:
+            self.pub_bg_map.publish(pack_xyzrgb_uniform_pc2(opt_bg, self.bg_rgb, "camera_init", stamp))
+        if len(opt_trunk) > 0:
+            self.pub_matched_map.publish(pack_xyzrgb_uniform_pc2(opt_trunk, self.trunk_rgb, "camera_init", stamp))
+        self.pub_markers.publish(self.build_trunk_markers(stamp))
+
+        msg = (
+            f"[ONLINE LOOP CLOSURE] {len(new_edges)} edges | PGO {pgo_stats.get('iters', 0)} iters "
+            f"({pgo_stats.get('solve_ms', 0.0):.0f} ms) | loop res: "
+            f"{pgo_stats.get('init_loop_trans_med_m', 0.0):.2f}m -> {pgo_stats.get('final_loop_trans_med_cm', 0.0):.2f}cm | "
+            f"Landmarks: {len(landmarks)} -> {len(opt_landmarks)} ({len(merged_pairs)} loop pairs merged)"
+        )
+        rospy.loginfo(f"[semantic_trunk] {msg}")
+        return True, msg
+
+    def loop_closure_loop(self):
+        while not rospy.is_shutdown():
+            if not self.loop_event.wait(timeout=0.3):
+                continue
+            self.loop_event.clear()
+            force = self._loop_force_full
+            self._loop_force_full = False
+            try:
+                self._run_online_loop_and_pgo(force_full=force)
+            except Exception as exc:
+                rospy.logwarn(f"[semantic_trunk] Online loop-closure/PGO warning: {exc}")
+
+    def handle_optimize_map(self, _req):
+        if not self.enable_geometry:
+            return TriggerResponse(success=False, message="enable_geometry is False.")
+        try:
+            ok, msg = self._run_online_loop_and_pgo(force_full=True)
+            return TriggerResponse(success=ok, message=msg)
+        except Exception as exc:
+            return TriggerResponse(success=False, message=f"Optimize failed: {exc}")
 
     def build_trunk_markers(self, stamp):
         ma = MarkerArray()
@@ -417,23 +762,53 @@ class SemanticTrunkNode:
         del_m.action = Marker.DELETEALL
         ma.markers.append(del_m)
 
-        with self.tracker_lock:
-            landmarks = list(self.tracker.all_confirmed_landmarks())
+        with self.pgo_lock:
+            opt_lms = list(self.opt_landmarks) if self.opt_landmarks is not None else None
 
-        for trk in landmarks:
-            tid = trk.track_id
-            p0 = trk.p0
-            v = trk.v
-            diam_m = max(0.06, trk.diam_mm * 1e-3)
-            t_lo = min(-0.6, trk.t_min)
-            t_hi = max(0.8, trk.t_max)
+        if opt_lms is not None:
+            items = [
+                (
+                    int(l["id"]),
+                    np.asarray(l["p0_dbh"], dtype=np.float64),
+                    np.asarray(l["pca_axis"], dtype=np.float64),
+                    float(l["diameter_mm"]),
+                    float(l.get("t_min_m", -0.8)),
+                    float(l.get("t_max_m", 1.2)),
+                    float(l["inclination_deg"]),
+                    float(l["dist_origin_m"]),
+                    len(l.get("merged_loop_ids", [])) > 0,
+                )
+                for l in opt_lms
+            ]
+        else:
+            with self.tracker_lock:
+                landmarks = list(self.tracker.all_confirmed_landmarks())
+            items = [
+                (
+                    int(trk.track_id),
+                    trk.p0,
+                    trk.v,
+                    float(trk.diam_mm),
+                    float(trk.t_min),
+                    float(trk.t_max),
+                    float(trk.inclination_deg),
+                    float(trk.dist_origin),
+                    False,
+                )
+                for trk in landmarks
+            ]
+
+        for tid, p0, v, diam_mm, t_min, t_max, inc_deg, dist_orig, is_loop_merged in items:
+            diam_m = max(0.06, diam_mm * 1e-3)
+            t_lo = min(-0.6, t_min)
+            t_hi = max(0.8, t_max)
             height = float(np.clip(t_hi - t_lo, 1.0, 6.0))
             p_mid = p0 + 0.5 * (t_lo + t_hi) * v
             p_bot = p0 + t_lo * v
             p_top = p0 + t_hi * v
             qx, qy, qz, qw = axis_z_to_vec_quat(v)
 
-            # 1. Translucent 3D fitted cylinder
+            # 1. Translucent 3D fitted cylinder (cyan-green for loop-merged trees!)
             cyl = Marker()
             cyl.header.frame_id = "camera_init"
             cyl.header.stamp = stamp
@@ -451,10 +826,16 @@ class SemanticTrunkNode:
             cyl.scale.x = diam_m
             cyl.scale.y = diam_m
             cyl.scale.z = height
-            cyl.color.r = 0.15
-            cyl.color.g = 0.95
-            cyl.color.b = 0.40
-            cyl.color.a = 0.45
+            if is_loop_merged:
+                cyl.color.r = 0.05
+                cyl.color.g = 0.95
+                cyl.color.b = 0.95
+                cyl.color.a = 0.62
+            else:
+                cyl.color.r = 0.15
+                cyl.color.g = 0.95
+                cyl.color.b = 0.40
+                cyl.color.a = 0.45
             ma.markers.append(cyl)
 
             # 2. Bright yellow 3D PCA principal axis arrow
@@ -512,13 +893,14 @@ class SemanticTrunkNode:
             txt.pose.position.z = float(p_top[2] + 0.45)
             txt.pose.orientation.w = 1.0
             txt.scale.z = 0.35
-            txt.color.r = 1.0
+            txt.color.r = 0.3 if is_loop_merged else 1.0
             txt.color.g = 1.0
             txt.color.b = 1.0
             txt.color.a = 0.95
+            lc_tag = " [LC]" if is_loop_merged else ""
             txt.text = (
-                f"T#{tid} D:{trk.diam_mm/10.0:.1f}cm\n"
-                f"Inc:{trk.inclination_deg:.1f}deg d:{trk.dist_origin:.1f}m"
+                f"T#{tid}{lc_tag} D:{diam_mm/10.0:.1f}cm\n"
+                f"Inc:{inc_deg:.1f}deg d:{dist_orig:.1f}m"
             )
             ma.markers.append(txt)
 
@@ -575,7 +957,7 @@ class SemanticTrunkNode:
         if self.enable_geometry:
             with self.tracker_lock:
                 with self.map_lock:
-                    _, map_saved = self.map_recorder.save_all(
+                    payload, map_saved = self.map_recorder.save_all(
                         self.save_map_dir,
                         self.save_map_prefix,
                         self.tracker,
@@ -585,6 +967,75 @@ class SemanticTrunkNode:
                         prune_weak=self.prune_weak_on_save,
                     )
             saved_files.extend(map_saved)
+
+            # M4.5: Run final full-trajectory PGO pass (if loop closure enabled & frames added) and export opt outputs
+            if self.enable_loop_closure:
+                with self.pgo_lock:
+                    need_final = len(payload["keyframes"]) > self.opt_n_kfs
+                if need_final:
+                    try:
+                        self._run_online_loop_and_pgo(force_full=True)
+                    except Exception as exc:
+                        rospy.logwarn(f"[semantic_trunk] Final PGO pass warning: {exc}")
+
+                with self.pgo_lock:
+                    opt_poses = list(self.opt_poses) if self.opt_poses is not None else None
+                    opt_lms = list(self.opt_landmarks) if self.opt_landmarks is not None else None
+                    opt_bg = self.opt_bg_pts.copy() if self.opt_bg_pts is not None else None
+                    opt_trk = self.opt_trunk_pts.copy() if self.opt_trunk_pts is not None else None
+                    merged_pairs = list(self.opt_merged_pairs)
+                    pgo_stats = dict(self.last_pgo_stats)
+
+                if opt_poses is not None and len(opt_poses) == len(payload["keyframes"]):
+                    opt_tum = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_opt_trajectory.tum")
+                    with open(opt_tum, "w") as f:
+                        f.write("# timestamp tx ty tz qx qy qz qw\n")
+                        for kf, T in zip(payload["keyframes"], opt_poses):
+                            qx, qy, qz, qw = rot_to_quat(T[:3, :3])
+                            f.write(
+                                f"{kf['stamp']:.6f} {T[0,3]:.6f} {T[1,3]:.6f} {T[2,3]:.6f} "
+                                f"{qx:.6f} {qy:.6f} {qz:.6f} {qw:.6f}\n"
+                            )
+                    saved_files.append(f"{opt_tum} ({len(opt_poses)} poses)")
+
+                if opt_lms is not None:
+                    opt_lm_json = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_opt_landmarks.json")
+                    with open(opt_lm_json, "w") as f:
+                        json.dump(
+                            {
+                                "frame_id": "camera_init",
+                                "num_landmarks_before_pgo": len(payload["landmarks"]),
+                                "num_landmarks_after_pgo": len(opt_lms),
+                                "pgo_stats": pgo_stats,
+                                "merged_loop_pairs": merged_pairs,
+                                "landmarks": opt_lms,
+                            },
+                            f,
+                            indent=2,
+                        )
+                    saved_files.append(f"{opt_lm_json} ({len(opt_lms)} trunks)")
+
+                if opt_trk is not None and len(opt_trk) > 0:
+                    opt_trk_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_opt_trunks_only.pcd")
+                    save_pcd(opt_trk_path, opt_trk, np.tile(np.array([self.trunk_rgb], dtype=np.uint8), (len(opt_trk), 1)))
+                    saved_files.append(f"{opt_trk_path} ({len(opt_trk)} pts)")
+
+                if opt_bg is not None and len(opt_bg) > 0:
+                    if opt_trk is not None and len(opt_trk) > 0:
+                        tree_ot = cKDTree(opt_trk)
+                        d_ob, _ = tree_ot.query(opt_bg, k=1, distance_upper_bound=0.10)
+                        bg_c = opt_bg[~np.isfinite(d_ob)]
+                        f_pts = np.vstack([bg_c, opt_trk])
+                        f_rgb = np.vstack([
+                            np.tile(np.array([self.bg_rgb], dtype=np.uint8), (len(bg_c), 1)),
+                            np.tile(np.array([self.trunk_rgb], dtype=np.uint8), (len(opt_trk), 1)),
+                        ])
+                    else:
+                        f_pts = opt_bg
+                        f_rgb = np.tile(np.array([self.bg_rgb], dtype=np.uint8), (len(opt_bg), 1))
+                    opt_full_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_opt_full_map.pcd")
+                    save_pcd(opt_full_path, f_pts, f_rgb)
+                    saved_files.append(f"{opt_full_path} ({len(f_pts)} pts)")
 
         return True, "Saved semantic outputs: " + " | ".join(saved_files)
 
@@ -653,8 +1104,21 @@ class SemanticTrunkNode:
             bg_pts = self.bg_map.points.copy() if should_pub else None
 
         if bg_pts is not None and len(bg_pts) > 0:
+            with self.pgo_lock:
+                opt_bg = self.opt_bg_pts
+                raw_len = self._opt_bg_raw_len
+                T_tail = self.T_opt_raw_tail.copy()
+            if opt_bg is not None and len(opt_bg) > 0:
+                if len(bg_pts) > raw_len:
+                    new_pts = bg_pts[raw_len:].astype(np.float64)
+                    new_opt = ((T_tail[:3, :3] @ new_pts.T).T + T_tail[:3, 3]).astype(np.float32)
+                    pub_pts = np.vstack([opt_bg, new_opt])
+                else:
+                    pub_pts = opt_bg
+            else:
+                pub_pts = bg_pts
             self.pub_bg_map.publish(
-                pack_xyzrgb_uniform_pc2(bg_pts, self.bg_rgb, "camera_init", msg.header.stamp)
+                pack_xyzrgb_uniform_pc2(pub_pts, self.bg_rgb, "camera_init", msg.header.stamp)
             )
 
     def rgbd_cb(self, rgb_msg, depth_msg):
@@ -899,6 +1363,31 @@ class SemanticTrunkNode:
                     self.map_recorder.record_keyframe(
                         kf_id, t_img, travel_m, T_w_imu, T_w_crect, obs_track_pairs
                     )
+                self._frame_counter += 1
+                # Trigger non-blocking background loop-closure check every loop_check_interval_m
+                if (
+                    self.enable_loop_closure
+                    and travel_m >= self.loop_min_travel_gap_m + 5.0
+                    and (travel_m - self._last_loop_check_travel) >= self.loop_check_interval_m
+                ):
+                    self._last_loop_check_travel = travel_m
+                    self.loop_event.set()
+
+                # Publish raw & (if PGO active) optimized paths every 5 frames
+                if self._frame_counter % 5 == 0:
+                    with self.map_lock:
+                        raw_kfs = [np.asarray(k["T_w_imu"], dtype=np.float64) for k in self.map_recorder.keyframes]
+                    self.pub_raw_path.publish(self._build_nav_path(raw_kfs, stamp))
+                    with self.pgo_lock:
+                        opt_p = list(self.opt_poses) if self.opt_poses is not None else None
+                        n_opt = self.opt_n_kfs
+                        T_tail = self.T_opt_raw_tail.copy()
+                    if opt_p is not None:
+                        if len(raw_kfs) > n_opt:
+                            opt_live = opt_p + [T_tail @ T for T in raw_kfs[n_opt:]]
+                        else:
+                            opt_live = opt_p
+                        self.pub_opt_path.publish(self._build_nav_path(opt_live, stamp))
 
             # Draw 2D segmented image + pruned skeleton + tracked semantic labels
             bgr_col = self.trunk_bgr
@@ -927,14 +1416,21 @@ class SemanticTrunkNode:
 
             with self.trunk_lock:
                 trunk_map_pts = self.trunk_map.points.copy()
+            with self.pgo_lock:
+                opt_trk = self.opt_trunk_pts
+                trk_raw_len = self._opt_trunk_raw_len
+                T_tail_trk = self.T_opt_raw_tail.copy()
+                n_loops = len(self.online_loop_edges)
+                n_opt_lms = len(self.opt_landmarks) if self.opt_landmarks is not None else None
             with self.tracker_lock:
-                n_landmarks = len(self.tracker.all_confirmed_landmarks())
+                n_landmarks = n_opt_lms if n_opt_lms is not None else len(self.tracker.all_confirmed_landmarks())
 
             total_ms = (time.perf_counter() - t_start) * 1000.0
             self.timing_stats.append((seg_ms, skel_ms_sum, match_ms_sum, geom3d_ms_sum, total_ms))
 
+            lc_str = f" | LC:{n_loops}" if n_loops > 0 else ""
             status = (
-                f"Trunks:{n_det}/{n_matched_inst} | Landmarks:{n_landmarks} | "
+                f"Trunks:{n_det}/{n_matched_inst} | Landmarks:{n_landmarks}{lc_str} | "
                 f"Seg:{seg_ms:.0f} Skel:{skel_ms_sum:.0f} Match:{match_ms_sum:.0f} G3D:{geom3d_ms_sum:.1f}ms (Tot:{total_ms:.0f}ms)"
             )
             cv2.rectangle(vis, (0, 0), (W, 34), (20, 20, 20), -1)
@@ -952,8 +1448,17 @@ class SemanticTrunkNode:
                 )
 
             if len(trunk_map_pts) > 0:
+                if opt_trk is not None and len(opt_trk) > 0:
+                    if len(trunk_map_pts) > trk_raw_len:
+                        new_t = trunk_map_pts[trk_raw_len:].astype(np.float64)
+                        new_t_opt = ((T_tail_trk[:3, :3] @ new_t.T).T + T_tail_trk[:3, 3]).astype(np.float32)
+                        pub_trk = np.vstack([opt_trk, new_t_opt])
+                    else:
+                        pub_trk = opt_trk
+                else:
+                    pub_trk = trunk_map_pts
                 self.pub_matched_map.publish(
-                    pack_xyzrgb_uniform_pc2(trunk_map_pts, self.trunk_rgb, "camera_init", stamp)
+                    pack_xyzrgb_uniform_pc2(pub_trk, self.trunk_rgb, "camera_init", stamp)
                 )
 
             if self.enable_geometry:

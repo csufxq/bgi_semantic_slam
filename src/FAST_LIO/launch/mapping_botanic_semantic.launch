@@ -14,6 +14,10 @@
 	<!-- Enable 3D semantic geometry extraction (diameter / PCA axis / DBH p0) & RViz markers -->
 	<arg name="enable_geometry" default="true" />
 	<arg name="dbh_height_m" default="1.30" />
+	<!-- M4.5: Enable real-time background semantic loop closure & sparse SE(3) PGO -->
+	<arg name="enable_loop_closure" default="true" />
+	<arg name="loop_check_interval_m" default="2.5" />
+	<arg name="loop_min_travel_gap_m" default="30.0" />
 	<!-- Auto-save global semantic map PCDs & landmarks JSON/CSV on node exit (Ctrl+C) -->
 	<arg name="save_map_on_exit" default="true" />
 	<arg name="save_map_dir" default="$(find fast_lio)/PCD/semantic" />
@@ -47,6 +51,9 @@
 		<param name="trunk_color_rgb" value="$(arg trunk_color_rgb)" />
 		<param name="enable_geometry" value="$(arg enable_geometry)" />
 		<param name="dbh_height_m" value="$(arg dbh_height_m)" />
+		<param name="enable_loop_closure" value="$(arg enable_loop_closure)" />
+		<param name="loop_check_interval_m" value="$(arg loop_check_interval_m)" />
+		<param name="loop_min_travel_gap_m" value="$(arg loop_min_travel_gap_m)" />
 		<param name="save_map_on_exit" value="$(arg save_map_on_exit)" />
 		<param name="save_map_dir" value="$(arg save_map_dir)" />
 		<param name="save_map_prefix" value="$(arg save_map_prefix)" />

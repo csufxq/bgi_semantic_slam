@@ -55,6 +55,7 @@ except ImportError:
     Trigger = None
     TriggerResponse = None
 
+from semantic_map import SemanticMapRecorder
 from trunk_geometry import (
     Trunk3DTracker,
     TrunkGeomConfig,
@@ -336,6 +337,9 @@ class SemanticTrunkNode:
         )
         self.tracker = Trunk3DTracker(self.geom_cfg)
         self.tracker_lock = threading.Lock()
+        self.map_recorder = SemanticMapRecorder(frame_id="camera_init")
+        self.map_lock = threading.Lock()
+        self.prune_weak_on_save = bool(rospy.get_param("~prune_weak_on_save", False))
 
         rospy.loginfo(f"[semantic_trunk] Loading calibration from {self.calib_yaml}")
         self.T_imu_crect, self.K = load_calib_matrices(self.calib_yaml)
@@ -529,10 +533,12 @@ class SemanticTrunkNode:
         with self.trunk_lock:
             trunk_pts = self.trunk_map.points.copy()
         with self.tracker_lock:
-            landmarks = [t.to_dict() for t in self.tracker.all_confirmed_landmarks()]
+            n_lm_now = len(self.tracker.all_confirmed_landmarks())
+        with self.map_lock:
+            n_kf_now = len(self.map_recorder.keyframes)
 
-        if len(bg_pts) == 0 and len(trunk_pts) == 0 and len(landmarks) == 0:
-            return False, "Maps and landmarks are empty; nothing to save."
+        if len(bg_pts) == 0 and len(trunk_pts) == 0 and n_lm_now == 0 and n_kf_now == 0:
+            return False, "Maps, keyframes and landmarks are empty; nothing to save."
 
         os.makedirs(self.save_map_dir, exist_ok=True)
         saved_files = []
@@ -567,46 +573,18 @@ class SemanticTrunkNode:
             saved_files.append(f"{full_path} ({len(full_pts)} pts)")
 
         if self.enable_geometry:
-            lm_json_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_landmarks.json")
-            payload = {
-                "frame_id": "camera_init",
-                "dbh_height_m": self.geom_cfg.dbh_height_m,
-                "num_landmarks": len(landmarks),
-                "timing_summary_ms": self._summarize_timings(),
-                "landmarks": landmarks,
-            }
-            with open(lm_json_path, "w") as f:
-                json.dump(payload, f, indent=2)
-            saved_files.append(f"{lm_json_path} ({len(landmarks)} trunks)")
-
-            if landmarks:
-                lm_csv_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_landmarks.csv")
-                with open(lm_csv_path, "w", newline="") as f:
-                    fields = [
-                        "id", "hits", "diameter_mm", "inclination_deg", "linearity",
-                        "p0_x", "p0_y", "p0_z", "z_gnd", "dist_origin_m",
-                        "vx", "vy", "vz", "diam_source",
-                    ]
-                    w = csv.DictWriter(f, fieldnames=fields)
-                    w.writeheader()
-                    for lm in landmarks:
-                        w.writerow({
-                            "id": lm["id"],
-                            "hits": lm["hits"],
-                            "diameter_mm": lm["diameter_mm"],
-                            "inclination_deg": lm["inclination_deg"],
-                            "linearity": lm["linearity"],
-                            "p0_x": lm["p0_dbh"][0],
-                            "p0_y": lm["p0_dbh"][1],
-                            "p0_z": lm["p0_dbh"][2],
-                            "z_gnd": lm["z_gnd"],
-                            "dist_origin_m": lm["dist_origin_m"],
-                            "vx": lm["pca_axis"][0],
-                            "vy": lm["pca_axis"][1],
-                            "vz": lm["pca_axis"][2],
-                            "diam_source": lm["diam_source"],
-                        })
-                saved_files.append(lm_csv_path)
+            with self.tracker_lock:
+                with self.map_lock:
+                    _, map_saved = self.map_recorder.save_all(
+                        self.save_map_dir,
+                        self.save_map_prefix,
+                        self.tracker,
+                        self.T_imu_crect,
+                        self.K,
+                        self._summarize_timings(),
+                        prune_weak=self.prune_weak_on_save,
+                    )
+            saved_files.extend(map_saved)
 
         return True, "Saved semantic outputs: " + " | ".join(saved_files)
 
@@ -812,6 +790,12 @@ class SemanticTrunkNode:
             seg_ms = (time.perf_counter() - t_seg0) * 1000.0
 
             T_w_imu = self.lookup_T_world_imu(t_img)
+            T_w_crect = (T_w_imu @ self.T_imu_crect) if T_w_imu is not None else None
+            kf_id, travel_m = None, None
+            if T_w_imu is not None:
+                with self.map_lock:
+                    kf_id, travel_m = self.map_recorder.next_keyframe_meta(T_w_imu)
+
             with self.lidar_lock:
                 local_lidar = (
                     np.vstack(list(self.lidar_frames))
@@ -838,7 +822,6 @@ class SemanticTrunkNode:
                     W,
                 )
                 n_det = len(masks)
-                T_w_crect = (T_w_imu @ self.T_imu_crect) if T_w_imu is not None else None
 
                 for i, m in enumerate(masks):
                     # Option A: 2D skeleton fork removal + vision normal-ray fallback diameter
@@ -898,15 +881,24 @@ class SemanticTrunkNode:
 
                     frame_draw_meta.append((i, m, active_mask, boxes[i], confs[i], n_lpts, used_fallback, skel_info, geom))
 
-            # Cross-frame Trunk3DTracker update (adaptive KF diameter + PCA axis fusion + DBH p0)
+            # Cross-frame Trunk3DTracker update + M3.1/M3.2 keyframe co-visibility recording
             det_to_trk = {}
-            if self.enable_geometry and frame_obs:
+            obs_track_pairs = []
+            if self.enable_geometry and T_w_imu is not None:
                 obs_only = [g for _, g in frame_obs]
                 with self.tracker_lock:
-                    local_map = self.tracker.update(obs_only)
-                for obs_k, (orig_i, _) in enumerate(frame_obs):
+                    local_map = self.tracker.update(
+                        obs_only, stamp=t_img, kf_id=kf_id, travel_m=travel_m
+                    )
+                for obs_k, (orig_i, geom_item) in enumerate(frame_obs):
                     if obs_k in local_map:
-                        det_to_trk[orig_i] = local_map[obs_k]
+                        trk = local_map[obs_k]
+                        det_to_trk[orig_i] = trk
+                        obs_track_pairs.append((geom_item, trk))
+                with self.map_lock:
+                    self.map_recorder.record_keyframe(
+                        kf_id, t_img, travel_m, T_w_imu, T_w_crect, obs_track_pairs
+                    )
 
             # Draw 2D segmented image + pruned skeleton + tracked semantic labels
             bgr_col = self.trunk_bgr

@@ -1,18 +1,23 @@
 #!/home/fxq/anaconda3/envs/foundation_stereo/bin/python
-"""Real-time Tree-Trunk 2D Instance Segmentation + 2D->3D Cross-Modal LiDAR Matching & Semantic Map Node.
+"""Real-time Tree-Trunk 2D Instance Segmentation + 2D->3D Cross-Modal LiDAR Matching,
+3D Semantic Geometry Extraction (Diameter / 3D PCA Axis / DBH Spatial Position),
+Cross-Frame Kalman Tracking, RViz Marker Visualization & Semantic Map/Landmark Export.
 
 Launched directly alongside FAST-LIO2 via:
     roslaunch fast_lio mapping_botanic_semantic.launch
 
-Publishes (all in `camera_init` with Decay Time = 0 in RViz, immune to wall-clock vs bag-time mismatch):
-  - /semantic/seg_image          (sensor_msgs/Image, bgr8)       -> Real-time 2D tree trunk segmentation
-  - /semantic/bg_map             (sensor_msgs/PointCloud2, RGB8) -> Real-time accumulated 3D FAST-LIO2 map (light gray)
-  - /semantic/matched_map        (sensor_msgs/PointCloud2, RGB8) -> Real-time accumulated 3D tree trunks (unified color)
-  - /semantic/matched_cloud      (sensor_msgs/PointCloud2, RGB8) -> Current-frame matched 3D tree trunks (unified color)
-  - /semantic/object_rgbd_cloud  (sensor_msgs/PointCloud2, RGB8) -> Current-frame camera 2D->3D trunk cloud (debug)
+Publishes (all in `camera_init` with Decay Time = 0 in RViz):
+  - /semantic/seg_image          (sensor_msgs/Image, bgr8)             -> Real-time 2D tree trunk seg + skeleton
+  - /semantic/bg_map             (sensor_msgs/PointCloud2, RGB8)       -> Real-time accumulated 3D FAST-LIO2 map
+  - /semantic/matched_map        (sensor_msgs/PointCloud2, RGB8)       -> Real-time accumulated 3D tree trunks
+  - /semantic/matched_cloud      (sensor_msgs/PointCloud2, RGB8)       -> Current-frame matched 3D tree trunks
+  - /semantic/trunk_markers      (visualization_msgs/MarkerArray)      -> 3D fitted cylinders, PCA axes, DBH & labels
+  - /semantic/object_rgbd_cloud  (sensor_msgs/PointCloud2, RGB8)       -> Camera 2D->3D trunk cloud (debug)
 """
 
 import collections
+import csv
+import json
 import os
 import sys
 import threading
@@ -21,6 +26,10 @@ import time
 for _ros_p in ("/opt/ros/noetic/lib/python3/dist-packages",):
     if _ros_p not in sys.path:
         sys.path.append(_ros_p)
+
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
 for _k in ("ALL_PROXY", "all_proxy"):
     if os.environ.get(_k, "").startswith("socks://"):
@@ -35,14 +44,23 @@ from ultralytics import YOLOE
 
 import message_filters
 import rospy
+from geometry_msgs.msg import Point
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image, PointCloud2, PointField
+from visualization_msgs.msg import Marker, MarkerArray
 
 try:
     from std_srvs.srv import Trigger, TriggerResponse
 except ImportError:
     Trigger = None
     TriggerResponse = None
+
+from trunk_geometry import (
+    Trunk3DTracker,
+    TrunkGeomConfig,
+    estimate_trunk_3d_geometry,
+    extract_main_trunk_skeleton_and_vis_diam,
+)
 
 
 def save_pcd(path, pts, colors_rgb):
@@ -103,6 +121,23 @@ def slerp(q0, q1, alpha):
     return (np.sin((1.0 - alpha) * theta) / sin_t) * q0 + (np.sin(alpha * theta) / sin_t) * q1
 
 
+def axis_z_to_vec_quat(v):
+    """Quaternion (x, y, z, w) rotating +Z (0,0,1) onto unit vector v (v_z >= 0)."""
+    v = np.asarray(v, dtype=np.float64)
+    v = v / (np.linalg.norm(v) + 1e-12)
+    if v[2] < 0:
+        v = -v
+    ax = np.array([-v[1], v[0], 0.0], dtype=np.float64)
+    ax_norm = float(np.linalg.norm(ax))
+    if ax_norm < 1e-6:
+        return (0.0, 0.0, 0.0, 1.0)
+    ax /= ax_norm
+    angle = float(np.arccos(np.clip(v[2], -1.0, 1.0)))
+    s = float(np.sin(0.5 * angle))
+    c = float(np.cos(0.5 * angle))
+    return (float(ax[0] * s), float(ax[1] * s), float(ax[2] * s), c)
+
+
 def load_calib_matrices(calib_yaml):
     with open(calib_yaml, "r") as f:
         cfg = yaml.safe_load(f)
@@ -141,7 +176,6 @@ def parse_xyz_pc2(msg):
 
 
 def pack_xyzrgb_uniform_pc2(pts, rgb_tuple, frame_id, stamp):
-    """Fast vectorized PointCloud2 packing where all points share one RGB color."""
     n = len(pts)
     msg = PointCloud2()
     msg.header.stamp = stamp
@@ -242,7 +276,6 @@ class FastVoxelAccumulator:
             self._keys = uk
             self._pts = pts32[idx]
             return
-        # Fast vectorized membership check via sorted search
         pos = np.searchsorted(self._keys, uk)
         pos_clipped = np.minimum(pos, len(self._keys) - 1)
         is_new = self._keys[pos_clipped] != uk
@@ -284,16 +317,25 @@ class SemanticTrunkNode:
         self.trunk_map_voxel = float(rospy.get_param("~trunk_map_voxel", 0.05))
         self.min_matched_pts = int(rospy.get_param("~min_matched_pts", 15))
         self.fallback_rgbd = bool(rospy.get_param("~fallback_rgbd", True))
+        self.enable_geometry = bool(rospy.get_param("~enable_geometry", True))
         self.save_map_on_exit = bool(rospy.get_param("~save_map_on_exit", True))
         self.save_map_dir = str(rospy.get_param("~save_map_dir", "")).strip()
         self.save_map_prefix = str(rospy.get_param("~save_map_prefix", "semantic")).strip() or "semantic"
         self._saved_on_shutdown = False
 
-        # Unified semantic color for ALL detected tree trunks (default vivid emerald green)
         color_str = str(rospy.get_param("~trunk_color_rgb", "0,255,80"))
         self.trunk_rgb = tuple(int(c.strip()) for c in color_str.split(","))
         self.trunk_bgr = (self.trunk_rgb[2], self.trunk_rgb[1], self.trunk_rgb[0])
         self.bg_rgb = (180, 180, 188)
+
+        # Semantic geometry & cross-frame tracker config (DBH = z_gnd + 1.3m)
+        self.geom_cfg = TrunkGeomConfig(
+            min_depth_m=self.min_depth,
+            max_depth_m=self.max_depth,
+            dbh_height_m=float(rospy.get_param("~dbh_height_m", 1.30)),
+        )
+        self.tracker = Trunk3DTracker(self.geom_cfg)
+        self.tracker_lock = threading.Lock()
 
         rospy.loginfo(f"[semantic_trunk] Loading calibration from {self.calib_yaml}")
         self.T_imu_crect, self.K = load_calib_matrices(self.calib_yaml)
@@ -309,11 +351,13 @@ class SemanticTrunkNode:
             rospy.loginfo(f"[semantic_trunk] Encoding text prompt {prompts} ...")
             self.model.set_classes(prompts, self.model.get_text_pe(prompts))
 
-        # GPU warmup
         dummy = np.zeros((600, 960, 3), dtype=np.uint8)
         _ = self.model.predict(dummy, conf=self.conf, imgsz=self.imgsz, iou=0.45, verbose=False, device=0)
         torch.cuda.synchronize()
-        rospy.loginfo(f"[semantic_trunk] YOLOE ready on GPU! Unified trunk RGB = {self.trunk_rgb}")
+        rospy.loginfo(
+            f"[semantic_trunk] YOLOE ready! enable_geometry={self.enable_geometry}, "
+            f"DBH={self.geom_cfg.dbh_height_m:.2f}m, trunk_rgb={self.trunk_rgb}"
+        )
 
         # State buffers
         self.odom_lock = threading.Lock()
@@ -325,18 +369,19 @@ class SemanticTrunkNode:
         self.bg_map = FastVoxelAccumulator(self.bg_map_voxel, max_points=350000)
         self.trunk_map = FastVoxelAccumulator(self.trunk_map_voxel, max_points=250000)
         self.lidar_cnt = 0
+        self.timing_stats = []
 
-        # Latest RGB-D frame slot (drop old frames so visualization stays strictly real-time)
         self.frame_lock = threading.Lock()
         self.latest_rgbd = None
         self.frame_event = threading.Event()
 
-        # Publishers (latch=True on maps so RViz receives latest map immediately)
+        # Publishers
         self.pub_seg_img = rospy.Publisher("/semantic/seg_image", Image, queue_size=2)
         self.pub_bg_map = rospy.Publisher("/semantic/bg_map", PointCloud2, queue_size=1, latch=True)
         self.pub_matched_cloud = rospy.Publisher("/semantic/matched_cloud", PointCloud2, queue_size=2)
         self.pub_matched_map = rospy.Publisher("/semantic/matched_map", PointCloud2, queue_size=1, latch=True)
         self.pub_obj_rgbd = rospy.Publisher("/semantic/object_rgbd_cloud", PointCloud2, queue_size=2)
+        self.pub_markers = rospy.Publisher("/semantic/trunk_markers", MarkerArray, queue_size=1, latch=True)
 
         # Subscribers
         rospy.Subscriber("/Odometry", Odometry, self.odom_cb, queue_size=100)
@@ -359,30 +404,145 @@ class SemanticTrunkNode:
             f"save_map_dir='{self.save_map_dir}', prefix='{self.save_map_prefix}'"
         )
 
+    def build_trunk_markers(self, stamp):
+        ma = MarkerArray()
+        # Clear previous markers cleanly so updated cylinders/labels never ghost
+        del_m = Marker()
+        del_m.header.frame_id = "camera_init"
+        del_m.header.stamp = stamp
+        del_m.action = Marker.DELETEALL
+        ma.markers.append(del_m)
+
+        with self.tracker_lock:
+            landmarks = list(self.tracker.all_confirmed_landmarks())
+
+        for trk in landmarks:
+            tid = trk.track_id
+            p0 = trk.p0
+            v = trk.v
+            diam_m = max(0.06, trk.diam_mm * 1e-3)
+            t_lo = min(-0.6, trk.t_min)
+            t_hi = max(0.8, trk.t_max)
+            height = float(np.clip(t_hi - t_lo, 1.0, 6.0))
+            p_mid = p0 + 0.5 * (t_lo + t_hi) * v
+            p_bot = p0 + t_lo * v
+            p_top = p0 + t_hi * v
+            qx, qy, qz, qw = axis_z_to_vec_quat(v)
+
+            # 1. Translucent 3D fitted cylinder
+            cyl = Marker()
+            cyl.header.frame_id = "camera_init"
+            cyl.header.stamp = stamp
+            cyl.ns = "trunk_cylinders"
+            cyl.id = tid
+            cyl.type = Marker.CYLINDER
+            cyl.action = Marker.ADD
+            cyl.pose.position.x = float(p_mid[0])
+            cyl.pose.position.y = float(p_mid[1])
+            cyl.pose.position.z = float(p_mid[2])
+            cyl.pose.orientation.x = qx
+            cyl.pose.orientation.y = qy
+            cyl.pose.orientation.z = qz
+            cyl.pose.orientation.w = qw
+            cyl.scale.x = diam_m
+            cyl.scale.y = diam_m
+            cyl.scale.z = height
+            cyl.color.r = 0.15
+            cyl.color.g = 0.95
+            cyl.color.b = 0.40
+            cyl.color.a = 0.45
+            ma.markers.append(cyl)
+
+            # 2. Bright yellow 3D PCA principal axis arrow
+            arr = Marker()
+            arr.header.frame_id = "camera_init"
+            arr.header.stamp = stamp
+            arr.ns = "trunk_pca_axes"
+            arr.id = tid
+            arr.type = Marker.ARROW
+            arr.action = Marker.ADD
+            arr.points = [
+                Point(x=float(p_bot[0]), y=float(p_bot[1]), z=float(p_bot[2])),
+                Point(x=float(p_top[0]), y=float(p_top[1]), z=float(p_top[2])),
+            ]
+            arr.scale.x = 0.045
+            arr.scale.y = 0.10
+            arr.scale.z = 0.16
+            arr.color.r = 1.0
+            arr.color.g = 0.92
+            arr.color.b = 0.05
+            arr.color.a = 0.95
+            ma.markers.append(arr)
+
+            # 3. Red sphere at DBH (z_gnd + 1.3m) anchor point p0
+            sph = Marker()
+            sph.header.frame_id = "camera_init"
+            sph.header.stamp = stamp
+            sph.ns = "trunk_dbh_anchors"
+            sph.id = tid
+            sph.type = Marker.SPHERE
+            sph.action = Marker.ADD
+            sph.pose.position.x = float(p0[0])
+            sph.pose.position.y = float(p0[1])
+            sph.pose.position.z = float(p0[2])
+            sph.pose.orientation.w = 1.0
+            sph.scale.x = 0.14
+            sph.scale.y = 0.14
+            sph.scale.z = 0.14
+            sph.color.r = 1.0
+            sph.color.g = 0.15
+            sph.color.b = 0.15
+            sph.color.a = 1.0
+            ma.markers.append(sph)
+
+            # 4. Floating text label above trunk
+            txt = Marker()
+            txt.header.frame_id = "camera_init"
+            txt.header.stamp = stamp
+            txt.ns = "trunk_labels"
+            txt.id = tid
+            txt.type = Marker.TEXT_VIEW_FACING
+            txt.action = Marker.ADD
+            txt.pose.position.x = float(p_top[0])
+            txt.pose.position.y = float(p_top[1])
+            txt.pose.position.z = float(p_top[2] + 0.45)
+            txt.pose.orientation.w = 1.0
+            txt.scale.z = 0.35
+            txt.color.r = 1.0
+            txt.color.g = 1.0
+            txt.color.b = 1.0
+            txt.color.a = 0.95
+            txt.text = (
+                f"T#{tid} D:{trk.diam_mm/10.0:.1f}cm\n"
+                f"Inc:{trk.inclination_deg:.1f}deg d:{trk.dist_origin:.1f}m"
+            )
+            ma.markers.append(txt)
+
+        return ma
+
     def save_maps(self):
         if not self.save_map_dir:
-            return False, "save_map_dir is empty; skipped saving PCD."
+            return False, "save_map_dir is empty; skipped saving."
 
         with self.lidar_lock:
             bg_pts = self.bg_map.points.copy()
         with self.trunk_lock:
             trunk_pts = self.trunk_map.points.copy()
+        with self.tracker_lock:
+            landmarks = [t.to_dict() for t in self.tracker.all_confirmed_landmarks()]
 
-        if len(bg_pts) == 0 and len(trunk_pts) == 0:
-            return False, "Both background map and trunk map are empty; nothing to save."
+        if len(bg_pts) == 0 and len(trunk_pts) == 0 and len(landmarks) == 0:
+            return False, "Maps and landmarks are empty; nothing to save."
 
         os.makedirs(self.save_map_dir, exist_ok=True)
         saved_files = []
 
-        # 1. Save trunk-only semantic PCD
         if len(trunk_pts) > 0:
             trunk_rgb = np.tile(np.array([self.trunk_rgb], dtype=np.uint8), (len(trunk_pts), 1))
             trunk_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_trunks_only.pcd")
             save_pcd(trunk_path, trunk_pts, trunk_rgb)
             saved_files.append(f"{trunk_path} ({len(trunk_pts)} pts)")
 
-        # 2. Save fused global semantic map PCD (gray background + colored tree trunks;
-        #    prune gray background points overlapping trunk surfaces for crisp visualization)
         if len(bg_pts) > 0 and len(trunk_pts) > 0:
             tree_t = cKDTree(trunk_pts)
             d_bg, _ = tree_t.query(bg_pts, k=1, distance_upper_bound=0.10)
@@ -394,16 +554,74 @@ class SemanticTrunkNode:
         elif len(bg_pts) > 0:
             full_pts = bg_pts
             full_rgb = np.tile(np.array([self.bg_rgb], dtype=np.uint8), (len(bg_pts), 1))
-        else:
+        elif len(trunk_pts) > 0:
             full_pts = trunk_pts
             full_rgb = np.tile(np.array([self.trunk_rgb], dtype=np.uint8), (len(trunk_pts), 1))
+        else:
+            full_pts = np.empty((0, 3), dtype=np.float32)
+            full_rgb = np.empty((0, 3), dtype=np.uint8)
 
-        full_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_full_map.pcd")
-        save_pcd(full_path, full_pts, full_rgb)
-        saved_files.append(f"{full_path} ({len(full_pts)} pts)")
+        if len(full_pts) > 0:
+            full_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_full_map.pcd")
+            save_pcd(full_path, full_pts, full_rgb)
+            saved_files.append(f"{full_path} ({len(full_pts)} pts)")
 
-        msg = "Saved global semantic PCD map(s): " + " | ".join(saved_files)
-        return True, msg
+        if self.enable_geometry:
+            lm_json_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_landmarks.json")
+            payload = {
+                "frame_id": "camera_init",
+                "dbh_height_m": self.geom_cfg.dbh_height_m,
+                "num_landmarks": len(landmarks),
+                "timing_summary_ms": self._summarize_timings(),
+                "landmarks": landmarks,
+            }
+            with open(lm_json_path, "w") as f:
+                json.dump(payload, f, indent=2)
+            saved_files.append(f"{lm_json_path} ({len(landmarks)} trunks)")
+
+            if landmarks:
+                lm_csv_path = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_landmarks.csv")
+                with open(lm_csv_path, "w", newline="") as f:
+                    fields = [
+                        "id", "hits", "diameter_mm", "inclination_deg", "linearity",
+                        "p0_x", "p0_y", "p0_z", "z_gnd", "dist_origin_m",
+                        "vx", "vy", "vz", "diam_source",
+                    ]
+                    w = csv.DictWriter(f, fieldnames=fields)
+                    w.writeheader()
+                    for lm in landmarks:
+                        w.writerow({
+                            "id": lm["id"],
+                            "hits": lm["hits"],
+                            "diameter_mm": lm["diameter_mm"],
+                            "inclination_deg": lm["inclination_deg"],
+                            "linearity": lm["linearity"],
+                            "p0_x": lm["p0_dbh"][0],
+                            "p0_y": lm["p0_dbh"][1],
+                            "p0_z": lm["p0_dbh"][2],
+                            "z_gnd": lm["z_gnd"],
+                            "dist_origin_m": lm["dist_origin_m"],
+                            "vx": lm["pca_axis"][0],
+                            "vy": lm["pca_axis"][1],
+                            "vz": lm["pca_axis"][2],
+                            "diam_source": lm["diam_source"],
+                        })
+                saved_files.append(lm_csv_path)
+
+        return True, "Saved semantic outputs: " + " | ".join(saved_files)
+
+    def _summarize_timings(self):
+        if not self.timing_stats:
+            return {}
+        arr = np.array(self.timing_stats, dtype=np.float64)
+        return {
+            "frames_processed": int(len(arr)),
+            "mean_seg_ms": round(float(arr[:, 0].mean()), 2),
+            "mean_skel_ms": round(float(arr[:, 1].mean()), 2),
+            "mean_match_ms": round(float(arr[:, 2].mean()), 2),
+            "mean_geom3d_ms": round(float(arr[:, 3].mean()), 2),
+            "mean_total_ms": round(float(arr[:, 4].mean()), 2),
+        }
 
     def handle_save_map(self, _req):
         ok, msg = self.save_maps()
@@ -420,8 +638,11 @@ class SemanticTrunkNode:
         try:
             ok, msg = self.save_maps()
             print(f"[semantic_trunk] {msg}", flush=True)
+            ts = self._summarize_timings()
+            if ts:
+                print(f"[semantic_trunk] Timing summary: {ts}", flush=True)
         except Exception as exc:
-            print(f"[semantic_trunk] Failed to save PCD on exit: {exc}", flush=True)
+            print(f"[semantic_trunk] Failed to save outputs on exit: {exc}", flush=True)
 
     def odom_cb(self, msg):
         t = msg.header.stamp.to_sec()
@@ -601,7 +822,10 @@ class SemanticTrunkNode:
             vis = img_bgr.copy()
             matched_pts_all = []
             rgbd_pts_all = []
+            frame_obs = []
+            frame_draw_meta = []
 
+            skel_ms_sum, match_ms_sum, geom3d_ms_sum = 0.0, 0.0, 0.0
             n_det = 0
             n_matched_inst = 0
 
@@ -617,19 +841,33 @@ class SemanticTrunkNode:
                 T_w_crect = (T_w_imu @ self.T_imu_crect) if T_w_imu is not None else None
 
                 for i, m in enumerate(masks):
-                    pts_c = self.mask_to_camera_cloud(m, depth)
+                    # Option A: 2D skeleton fork removal + vision normal-ray fallback diameter
+                    if self.enable_geometry:
+                        skel_info = extract_main_trunk_skeleton_and_vis_diam(m, boxes[i], depth, self.K, self.geom_cfg)
+                        active_mask = skel_info["main_mask"]
+                        skel_ms_sum += skel_info["t_skel_ms"] + skel_info["t_vis_diam_ms"]
+                    else:
+                        skel_info = None
+                        active_mask = m
+
+                    t_m0 = time.perf_counter()
+                    pts_c = self.mask_to_camera_cloud(active_mask, depth)
                     n_lpts = 0
                     used_fallback = False
+                    geom = None
 
                     if T_w_crect is not None and len(pts_c) >= 15:
                         pts_w_obj = (T_w_crect[:3, :3] @ pts_c.T).T + T_w_crect[:3, 3]
                         rgbd_pts_all.append(pts_w_obj.astype(np.float32))
                         matched_l = self.match_with_lidar(pts_w_obj, local_lidar, T_w_crect[:3, 3])
+                        match_ms_sum += (time.perf_counter() - t_m0) * 1000.0
 
+                        pts_for_geom = None
                         if len(matched_l) >= self.min_matched_pts:
                             n_lpts = len(matched_l)
                             n_matched_inst += 1
                             matched_pts_all.append(matched_l)
+                            pts_for_geom = matched_l
                             with self.trunk_lock:
                                 self.trunk_map.add(matched_l)
                         elif self.fallback_rgbd:
@@ -639,31 +877,76 @@ class SemanticTrunkNode:
                                 used_fallback = True
                                 n_matched_inst += 1
                                 matched_pts_all.append(pts_fb)
+                                pts_for_geom = pts_fb
                                 with self.trunk_lock:
                                     self.trunk_map.add(pts_fb)
 
-                    # Unified semantic color for all tree trunks in 2D image (matches 3D map color!)
-                    bgr_col = self.trunk_bgr
-                    vis[m] = (0.45 * vis[m] + 0.55 * np.array(bgr_col, dtype=np.float32)).astype(np.uint8)
-                    contours, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                    cv2.drawContours(vis, contours, -1, bgr_col, 2)
+                        if self.enable_geometry and pts_for_geom is not None:
+                            geom = estimate_trunk_3d_geometry(
+                                pts_for_geom,
+                                local_lidar,
+                                T_w_crect[:3, 3],
+                                d_vis_mm=skel_info["d_vis_mm"] if skel_info else 0.0,
+                                cfg=self.geom_cfg,
+                            )
+                            geom3d_ms_sum += geom["t_total_3d_ms"]
+                            if geom["valid"] and geom["geom_pass"]:
+                                geom["conf"] = float(confs[i])
+                                frame_obs.append((i, geom))
+                    else:
+                        match_ms_sum += (time.perf_counter() - t_m0) * 1000.0
 
-                    x1, y1, _, _ = [int(v) for v in boxes[i]]
-                    tag = f"trunk {confs[i]:.2f}"
-                    if n_lpts > 0:
-                        tag += f" ({n_lpts}{'d' if used_fallback else 'L'})"
-                    cv2.putText(vis, tag, (x1, max(20, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, bgr_col, 2)
+                    frame_draw_meta.append((i, m, active_mask, boxes[i], confs[i], n_lpts, used_fallback, skel_info, geom))
+
+            # Cross-frame Trunk3DTracker update (adaptive KF diameter + PCA axis fusion + DBH p0)
+            det_to_trk = {}
+            if self.enable_geometry and frame_obs:
+                obs_only = [g for _, g in frame_obs]
+                with self.tracker_lock:
+                    local_map = self.tracker.update(obs_only)
+                for obs_k, (orig_i, _) in enumerate(frame_obs):
+                    if obs_k in local_map:
+                        det_to_trk[orig_i] = local_map[obs_k]
+
+            # Draw 2D segmented image + pruned skeleton + tracked semantic labels
+            bgr_col = self.trunk_bgr
+            for i, m_raw, active_mask, box, conf, n_lpts, used_fb, skel_info, geom in frame_draw_meta:
+                vis[active_mask] = (0.45 * vis[active_mask] + 0.55 * np.array(bgr_col, dtype=np.float32)).astype(np.uint8)
+                contours, _ = cv2.findContours(active_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(vis, contours, -1, bgr_col, 2)
+
+                if skel_info is not None:
+                    poly = skel_info["polyline_global"]
+                    if len(poly) >= 2:
+                        cv2.polylines(vis, [poly.reshape(-1, 1, 2)], False, (0, 255, 255), 2, cv2.LINE_AA)
+                    for jx, jy in skel_info["junctions_global"]:
+                        cv2.circle(vis, (jx, jy), 4, (255, 255, 255), -1)
+                        cv2.circle(vis, (jx, jy), 2, (0, 0, 255), -1)
+
+                x1, y1 = int(box[0]), int(box[1])
+                if i in det_to_trk:
+                    trk = det_to_trk[i]
+                    tag = f"T#{trk.track_id} D:{trk.diam_mm/10.0:.1f}cm Inc:{trk.inclination_deg:.0f}d"
+                elif geom is not None and geom["valid"]:
+                    tag = f"trunk D:{geom['diam_mm']/10.0:.1f}cm ({n_lpts}{'d' if used_fb else 'L'})"
+                else:
+                    tag = f"trunk {conf:.2f}" + (f" ({n_lpts}{'d' if used_fb else 'L'})" if n_lpts > 0 else "")
+                cv2.putText(vis, tag, (x1, max(20, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2)
 
             with self.trunk_lock:
                 trunk_map_pts = self.trunk_map.points.copy()
+            with self.tracker_lock:
+                n_landmarks = len(self.tracker.all_confirmed_landmarks())
 
             total_ms = (time.perf_counter() - t_start) * 1000.0
+            self.timing_stats.append((seg_ms, skel_ms_sum, match_ms_sum, geom3d_ms_sum, total_ms))
+
             status = (
-                f"Trunks: {n_det} det / {n_matched_inst} matched | "
-                f"Seg {seg_ms:.0f}ms | Total {total_ms:.0f}ms | TrunkVoxels: {len(trunk_map_pts)}"
+                f"Trunks:{n_det}/{n_matched_inst} | Landmarks:{n_landmarks} | "
+                f"Seg:{seg_ms:.0f} Skel:{skel_ms_sum:.0f} Match:{match_ms_sum:.0f} G3D:{geom3d_ms_sum:.1f}ms (Tot:{total_ms:.0f}ms)"
             )
             cv2.rectangle(vis, (0, 0), (W, 34), (20, 20, 20), -1)
-            cv2.putText(vis, status, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
+            cv2.putText(vis, status, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (255, 255, 255), 2)
 
             self.pub_seg_img.publish(pack_bgr_image(vis, "dalsa_rgb0_rect", stamp))
 
@@ -680,6 +963,9 @@ class SemanticTrunkNode:
                 self.pub_matched_map.publish(
                     pack_xyzrgb_uniform_pc2(trunk_map_pts, self.trunk_rgb, "camera_init", stamp)
                 )
+
+            if self.enable_geometry:
+                self.pub_markers.publish(self.build_trunk_markers(stamp))
 
             if rgbd_pts_all and self.pub_obj_rgbd.get_num_connections() > 0:
                 self.pub_obj_rgbd.publish(

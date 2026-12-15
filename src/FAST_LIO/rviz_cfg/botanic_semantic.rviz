@@ -129,6 +129,17 @@ Visualization Manager:
           Value: false
       Enabled: true
       Name: Semantic Mapping
+    - Class: rviz/MarkerArray
+      Enabled: true
+      Marker Topic: /semantic/trunk_markers
+      Name: Tree Trunk Geometry (Cylinders / PCA / DBH)
+      Namespaces:
+        trunk_cylinders: true
+        trunk_dbh_anchors: true
+        trunk_labels: true
+        trunk_pca_axes: true
+      Queue Size: 10
+      Value: true
     - Class: rviz/Image
       Enabled: true
       Image Topic: /semantic/seg_image

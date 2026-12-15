@@ -4,6 +4,7 @@ install/
 logs/
 *.bag
 *.pcd
+src/FAST_LIO/PCD/semantic/
 *.pt
 !config/tree_trunk_pe.pt
 *.pth

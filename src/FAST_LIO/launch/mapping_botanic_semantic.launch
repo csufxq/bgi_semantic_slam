@@ -11,7 +11,10 @@
 	<arg name="max_depth" default="12.0" />
 	<!-- Unified RGB color for all segmented tree trunks (default: vivid green 0,255,80) -->
 	<arg name="trunk_color_rgb" default="0,255,80" />
-	<!-- Auto-save global semantic map PCDs on node exit (Ctrl+C) -->
+	<!-- Enable 3D semantic geometry extraction (diameter / PCA axis / DBH p0) & RViz markers -->
+	<arg name="enable_geometry" default="true" />
+	<arg name="dbh_height_m" default="1.30" />
+	<!-- Auto-save global semantic map PCDs & landmarks JSON/CSV on node exit (Ctrl+C) -->
 	<arg name="save_map_on_exit" default="true" />
 	<arg name="save_map_dir" default="$(find fast_lio)/PCD/semantic" />
 	<arg name="save_map_prefix" default="semantic" />
@@ -42,6 +45,8 @@
 		<param name="pixel_stride" value="2" />
 		<param name="local_map_frames" value="20" />
 		<param name="trunk_color_rgb" value="$(arg trunk_color_rgb)" />
+		<param name="enable_geometry" value="$(arg enable_geometry)" />
+		<param name="dbh_height_m" value="$(arg dbh_height_m)" />
 		<param name="save_map_on_exit" value="$(arg save_map_on_exit)" />
 		<param name="save_map_dir" value="$(arg save_map_dir)" />
 		<param name="save_map_prefix" value="$(arg save_map_prefix)" />

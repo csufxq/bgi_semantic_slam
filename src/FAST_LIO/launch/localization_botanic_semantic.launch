@@ -1,0 +1,48 @@
+<launch>
+<!-- M5 One-Click Prior-Map Localization Mode (Zero-Initial-Guess Semantic-FAST-LIO-LOC) -->
+
+	<arg name="rviz" default="true" />
+	<arg name="init_mode" default="semantic" />  <!-- "semantic" (zero prior) or "manual" (RViz 2D Pose Estimate) -->
+	<arg name="prior_map_pcd" default="$(find fast_lio)/PCD/semantic/m4_optimized_full_map.pcd" />
+	<arg name="prior_landmarks_json" default="$(find fast_lio)/PCD/semantic/m4_optimized_landmarks.json" />
+	<arg name="model_path" default="$(find fast_lio)/../../third_party/weights/yoloe-11s-seg.pt" />
+	<arg name="text_pe_path" default="$(find fast_lio)/../../config/tree_trunk_pe.pt" />
+	<arg name="calib_yaml" default="$(find fast_lio)/../../config/botanic_calib.yaml" />
+	<arg name="min_init_trunks" default="3" />
+	<arg name="track_icp_hz" default="1.0" />
+	<arg name="save_on_exit" default="true" />
+	<arg name="save_dir" default="$(find fast_lio)/PCD/semantic" />
+	<arg name="save_prefix" default="m5_loc" />
+
+	<!-- 1. FAST-LIO2 Frontend (local odometry in `camera_init`, identical to FAST-LIO-LOC) -->
+	<rosparam command="load" file="$(find fast_lio)/config/botanic_avia_semantic.yaml" />
+	<param name="feature_extract_enable" type="bool" value="0"/>
+	<param name="point_filter_num" type="int" value="3"/>
+	<param name="max_iteration" type="int" value="3" />
+	<param name="filter_size_surf" type="double" value="0.5" />
+	<param name="filter_size_map" type="double" value="0.5" />
+	<param name="cube_side_length" type="double" value="1000" />
+	<param name="runtime_pos_log_enable" type="bool" value="0" />
+	<node pkg="fast_lio" type="fastlio_mapping" name="laserMapping" output="screen" />
+
+	<!-- 2. Semantic Global Relocalization + Continuous Open3D Point-to-Plane ICP Tracking -->
+	<node pkg="fast_lio" type="semantic_loc_node.py" name="semantic_loc_node" output="screen">
+		<param name="prior_map_pcd" value="$(arg prior_map_pcd)" />
+		<param name="prior_landmarks_json" value="$(arg prior_landmarks_json)" />
+		<param name="init_mode" value="$(arg init_mode)" />
+		<param name="calib_yaml" value="$(arg calib_yaml)" />
+		<param name="model_path" value="$(arg model_path)" />
+		<param name="text_pe_path" value="$(arg text_pe_path)" />
+		<param name="min_init_trunks" value="$(arg min_init_trunks)" />
+		<param name="track_icp_hz" value="$(arg track_icp_hz)" />
+		<param name="save_on_exit" value="$(arg save_on_exit)" />
+		<param name="save_dir" value="$(arg save_dir)" />
+		<param name="save_prefix" value="$(arg save_prefix)" />
+	</node>
+
+	<!-- 3. RViz in `map` Fixed Frame: Prior Map + 42 Prior Trunks + Live Aligned Scan + Global Path -->
+	<group if="$(arg rviz)">
+		<node launch-prefix="nice" pkg="rviz" type="rviz" name="rviz" args="-d $(find fast_lio)/rviz_cfg/botanic_localization.rviz" />
+	</group>
+
+</launch>

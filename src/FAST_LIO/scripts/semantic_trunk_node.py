@@ -326,7 +326,7 @@ class SemanticTrunkNode:
         self.lat_tol = float(rospy.get_param("~lat_tol", 0.14))
         self.local_map_frames = int(rospy.get_param("~local_map_frames", 20))
         self.local_voxel = float(rospy.get_param("~local_voxel", 0.04))
-        self.bg_map_voxel = float(rospy.get_param("~bg_map_voxel", 0.12))
+        self.bg_map_voxel = float(rospy.get_param("~bg_map_voxel", 0.15))
         self.trunk_map_voxel = float(rospy.get_param("~trunk_map_voxel", 0.05))
         self.min_matched_pts = int(rospy.get_param("~min_matched_pts", 15))
         self.fallback_rgbd = bool(rospy.get_param("~fallback_rgbd", True))
@@ -405,8 +405,8 @@ class SemanticTrunkNode:
         self.lidar_lock = threading.Lock()
         self.trunk_lock = threading.Lock()
         self.lidar_frames = collections.deque(maxlen=self.local_map_frames)
-        self.bg_map = FastVoxelAccumulator(self.bg_map_voxel, max_points=350000)
-        self.trunk_map = FastVoxelAccumulator(self.trunk_map_voxel, max_points=250000)
+        self.bg_map = FastVoxelAccumulator(self.bg_map_voxel, max_points=1500000)
+        self.trunk_map = FastVoxelAccumulator(self.trunk_map_voxel, max_points=500000)
         self.lidar_cnt = 0
         self.timing_stats = []
 

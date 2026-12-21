@@ -14,6 +14,11 @@
 	<!-- Enable 3D semantic geometry extraction (diameter / PCA axis / DBH p0) & RViz markers -->
 	<arg name="enable_geometry" default="true" />
 	<arg name="dbh_height_m" default="1.30" />
+	<!-- Open-Loop Sliding-Window Semantic-Geometric Smoother (SW-SBA: trunk cylinder BA + verticality + ground normal) -->
+	<arg name="enable_openloop_smoother" default="true" />
+	<arg name="openloop_window_m" default="35.0" />
+	<arg name="openloop_stride_m" default="3.0" />
+	<arg name="enable_ground_normal" default="true" />
 	<!-- M4.5: Enable real-time background semantic loop closure & sparse SE(3) PGO -->
 	<arg name="enable_loop_closure" default="true" />
 	<arg name="loop_check_interval_m" default="2.5" />
@@ -51,6 +56,10 @@
 		<param name="trunk_color_rgb" value="$(arg trunk_color_rgb)" />
 		<param name="enable_geometry" value="$(arg enable_geometry)" />
 		<param name="dbh_height_m" value="$(arg dbh_height_m)" />
+		<param name="enable_openloop_smoother" value="$(arg enable_openloop_smoother)" />
+		<param name="openloop_window_m" value="$(arg openloop_window_m)" />
+		<param name="openloop_stride_m" value="$(arg openloop_stride_m)" />
+		<param name="enable_ground_normal" value="$(arg enable_ground_normal)" />
 		<param name="enable_loop_closure" value="$(arg enable_loop_closure)" />
 		<param name="loop_check_interval_m" value="$(arg loop_check_interval_m)" />
 		<param name="loop_min_travel_gap_m" value="$(arg loop_min_travel_gap_m)" />

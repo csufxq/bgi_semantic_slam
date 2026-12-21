@@ -77,11 +77,12 @@ class SemanticMapRecorder:
         self._last_pos = pos.copy()
         return kf_id, float(self.total_travel_m)
 
-    def record_keyframe(self, kf_id, stamp, travel_m, T_w_imu, T_w_crect, obs_track_pairs):
-        """Record one processed RGB-D keyframe with its pose and matched tree-trunk observations.
+    def record_keyframe(self, kf_id, stamp, travel_m, T_w_imu, T_w_crect, obs_track_pairs, ground_obs=None):
+        """Record one processed RGB-D keyframe with its pose, trunk observations, and optional ground normal.
 
         Args:
             obs_track_pairs: list of (geom_dict, Trunk3DTrack) pairs observed in this frame.
+            ground_obs: optional dict from `extract_local_ground_normal_body` with `n_body`, `d_body`, `rmse_m`.
         """
         T_w_imu = np.asarray(T_w_imu, dtype=np.float64)
         T_w_crect = np.asarray(T_w_crect, dtype=np.float64)
@@ -115,18 +116,22 @@ class SemanticMapRecorder:
                 }
             )
 
-        self.keyframes.append(
-            {
-                "kf_id": int(kf_id),
-                "stamp": round(float(stamp), 6),
-                "travel_m": round(float(travel_m), 4),
-                "T_w_imu": _round_mat(T_w_imu, 6),
-                "T_w_crect": _round_mat(T_w_crect, 6),
-                "pos_imu": [round(float(x), 4) for x in T_w_imu[:3, 3]],
-                "pos_cam": [round(float(x), 4) for x in T_w_crect[:3, 3]],
-                "observations": obs_records,
-            }
-        )
+        kf_rec = {
+            "kf_id": int(kf_id),
+            "stamp": round(float(stamp), 6),
+            "travel_m": round(float(travel_m), 4),
+            "T_w_imu": _round_mat(T_w_imu, 6),
+            "T_w_crect": _round_mat(T_w_crect, 6),
+            "pos_imu": [round(float(x), 4) for x in T_w_imu[:3, 3]],
+            "pos_cam": [round(float(x), 4) for x in T_w_crect[:3, 3]],
+            "observations": obs_records,
+        }
+        if ground_obs is not None and "n_body" in ground_obs:
+            n_b = np.asarray(ground_obs["n_body"], dtype=np.float64)
+            kf_rec["ground_normal_body"] = [round(float(x), 5) for x in n_b]
+            kf_rec["ground_d_body"] = round(float(ground_obs.get("d_body", 0.0)), 4)
+            kf_rec["ground_rmse_m"] = round(float(ground_obs.get("rmse_m", 0.0)), 4)
+        self.keyframes.append(kf_rec)
 
     def build_map_payload(self, tracker, T_imu_crect, K_rect, timing_summary, prune_weak=False):
         """Finalize global consolidation, remap observation IDs, and return schema v2.0 dict."""

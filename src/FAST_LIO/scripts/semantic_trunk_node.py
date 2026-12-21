@@ -65,8 +65,15 @@ from pose_graph_opt import (
     optimize_pose_graph_se3,
     rebuild_global_landmarks_after_pgo,
     se3_inv,
+    so3_log,
 )
 from semantic_map import SemanticMapRecorder, build_local_submaps, rot_to_quat
+from semantic_openloop_smoother import (
+    OpenLoopSemanticConfig,
+    _extract_window_observations,
+    extract_local_ground_normal_body,
+    solve_semantic_window,
+)
 from semantic_reloc import RelocConfig, SemanticTreeRelocalizer
 from trunk_geometry import (
     Trunk3DTracker,
@@ -331,6 +338,10 @@ class SemanticTrunkNode:
         self.min_matched_pts = int(rospy.get_param("~min_matched_pts", 15))
         self.fallback_rgbd = bool(rospy.get_param("~fallback_rgbd", True))
         self.enable_geometry = bool(rospy.get_param("~enable_geometry", True))
+        self.enable_openloop_smoother = bool(rospy.get_param("~enable_openloop_smoother", True))
+        self.openloop_window_m = float(rospy.get_param("~openloop_window_m", 35.0))
+        self.openloop_stride_m = float(rospy.get_param("~openloop_stride_m", 3.0))
+        self.enable_ground_normal = bool(rospy.get_param("~enable_ground_normal", True))
         self.enable_loop_closure = bool(rospy.get_param("~enable_loop_closure", True))
         self.loop_check_interval_m = float(rospy.get_param("~loop_check_interval_m", 2.5))
         self.loop_min_travel_gap_m = float(rospy.get_param("~loop_min_travel_gap_m", 30.0))
@@ -356,14 +367,25 @@ class SemanticTrunkNode:
         self.map_lock = threading.Lock()
         self.prune_weak_on_save = bool(rospy.get_param("~prune_weak_on_save", False))
 
-        # M4.5 Online Semantic Loop Closure & Async PGO state
+        # M4.5 Online Semantic Loop Closure + Open-Loop Sliding-Window SW-SBA state
         self.reloc_cfg = RelocConfig()
         self.pgo_cfg = PGOConfig()
+        self.openloop_cfg = OpenLoopSemanticConfig(
+            window_travel_m=self.openloop_window_m,
+            optimize_stride_m=self.openloop_stride_m,
+            enable_ground_normal=self.enable_ground_normal,
+        )
         self.pgo_lock = threading.Lock()
         self.loop_event = threading.Event()
+        self.openloop_event = threading.Event()
         self._loop_force_full = False
         self._last_loop_check_travel = 0.0
+        self._last_openloop_travel = 0.0
         self.online_loop_edges = []
+        self.openloop_poses = None
+        self.openloop_n_kfs = 0
+        self.T_ol_raw_tail = np.eye(4, dtype=np.float64)
+        self.last_openloop_stats = {}
         self.opt_poses = None
         self.opt_landmarks = None
         self.opt_merged_pairs = []
@@ -422,6 +444,7 @@ class SemanticTrunkNode:
         self.pub_obj_rgbd = rospy.Publisher("/semantic/object_rgbd_cloud", PointCloud2, queue_size=2)
         self.pub_markers = rospy.Publisher("/semantic/trunk_markers", MarkerArray, queue_size=1, latch=True)
         self.pub_raw_path = rospy.Publisher("/semantic/raw_path", NavPath, queue_size=1, latch=True)
+        self.pub_openloop_path = rospy.Publisher("/semantic/openloop_path", NavPath, queue_size=1, latch=True)
         self.pub_opt_path = rospy.Publisher("/semantic/opt_path", NavPath, queue_size=1, latch=True)
         self.pub_loop_markers = rospy.Publisher("/semantic/loop_markers", MarkerArray, queue_size=1, latch=True)
 
@@ -442,11 +465,12 @@ class SemanticTrunkNode:
 
         self.worker = threading.Thread(target=self.process_loop, daemon=True)
         self.worker.start()
-        if self.enable_geometry and self.enable_loop_closure:
+        if self.enable_geometry and (self.enable_loop_closure or self.enable_openloop_smoother):
             self.loop_worker = threading.Thread(target=self.loop_closure_loop, daemon=True)
             self.loop_worker.start()
         rospy.loginfo(
-            f"[semantic_trunk] Node ready. enable_loop_closure={self.enable_loop_closure}, "
+            f"[semantic_trunk] Node ready. enable_openloop_smoother={self.enable_openloop_smoother}, "
+            f"enable_loop_closure={self.enable_loop_closure}, "
             f"save_map_on_exit={self.save_map_on_exit}, save_map_dir='{self.save_map_dir}', prefix='{self.save_map_prefix}'"
         )
 
@@ -732,17 +756,152 @@ class SemanticTrunkNode:
         rospy.loginfo(f"[semantic_trunk] {msg}")
         return True, msg
 
+    def _run_online_openloop_smoother(self):
+        """Causal open-loop sliding-window semantic-geometric BA (ZERO loop closure)."""
+        with self.tracker_lock:
+            with self.map_lock:
+                payload = self.map_recorder.build_map_payload(
+                    self.tracker,
+                    self.T_imu_crect,
+                    self.K,
+                    self._summarize_timings(),
+                    prune_weak=False,
+                )
+        keyframes = payload["keyframes"]
+        landmarks = payload["landmarks"]
+        K = len(keyframes)
+        if K < self.openloop_cfg.min_window_kfs:
+            return False, "Not enough keyframes for open-loop window."
+
+        raw_poses = [np.asarray(kf["T_w_imu"], dtype=np.float64) for kf in keyframes]
+        travels = [float(kf["travel_m"]) for kf in keyframes]
+
+        with self.pgo_lock:
+            prev_ol = list(self.openloop_poses) if self.openloop_poses is not None else None
+            has_loop = len(self.online_loop_edges) > 0
+
+        # Initialize/propagate causal open-loop poses up to current keyframe K-1
+        if prev_ol is None or len(prev_ol) == 0:
+            cur_poses = [T.copy() for T in raw_poses]
+        else:
+            cur_poses = [T.copy() for T in prev_ol[:K]]
+            for idx in range(len(cur_poses), K):
+                Z_step = se3_inv(raw_poses[idx - 1]) @ raw_poses[idx]
+                cur_poses.append(cur_poses[-1] @ Z_step)
+
+        # Slice causal sliding window covering last window_travel_m meters
+        k_end = K - 1
+        k_start = k_end
+        while k_start > 0 and (travels[k_end] - travels[k_start]) < self.openloop_cfg.window_travel_m:
+            k_start -= 1
+        k_start = max(k_start, k_end - self.openloop_cfg.max_window_kfs + 1)
+
+        win_odom = []
+        for idx in range(k_start, k_end):
+            Z_ij = se3_inv(raw_poses[idx]) @ raw_poses[idx + 1]
+            ds = float(np.linalg.norm(Z_ij[:3, 3]))
+            dth = float(np.linalg.norm(so3_log(Z_ij[:3, :3])))
+            win_odom.append((Z_ij, ds, dth))
+
+        win_obs, _ = _extract_window_observations(keyframes, k_start, k_end, self.openloop_cfg)
+        win_gnd = []
+        if self.openloop_cfg.enable_ground_normal:
+            for local_i, gk in enumerate(range(k_start, k_end + 1)):
+                nb = keyframes[gk].get("ground_normal_body")
+                if nb is not None and len(nb) == 3:
+                    v = np.asarray(nb, dtype=np.float64)
+                    vn = float(np.linalg.norm(v))
+                    if vn > 1e-6:
+                        win_gnd.append({"kf_idx": local_i, "n_body": v / vn, "weight": 1.0})
+
+        if not win_obs and not win_gnd:
+            return False, "No semantic trunk or ground observations in current window."
+
+        win_cfg = OpenLoopSemanticConfig(
+            **{**self.openloop_cfg.__dict__, "max_iters": self.openloop_cfg.incremental_max_iters}
+        )
+        opt_win, _, ol_stats = solve_semantic_window(
+            init_poses=cur_poses[k_start : k_end + 1],
+            odom_rel=win_odom,
+            obs_list=win_obs,
+            lm_init=None,
+            ground_obs=win_gnd,
+            anchor_pose=cur_poses[k_start],
+            cfg=win_cfg,
+        )
+        cur_poses[k_start : k_end + 1] = opt_win
+        T_ol_tail = cur_poses[-1] @ se3_inv(raw_poses[-1])
+
+        stamp = rospy.Time.from_sec(float(keyframes[-1]["stamp"]))
+        self.pub_openloop_path.publish(self._build_nav_path(cur_poses, stamp))
+
+        # Before any loop closure triggers (or in pure open-loop mode), also refresh RViz opt_path & clouds!
+        if not has_loop:
+            with self.lidar_lock:
+                bg_raw = self.bg_map.points.copy()
+            with self.trunk_lock:
+                trunk_raw = self.trunk_map.points.copy()
+            opt_bg, _ = deform_point_cloud_by_keyframes(
+                bg_raw, raw_poses, cur_poses, landmarks=landmarks, keyframes=keyframes, is_trunk_cloud=False
+            )
+            opt_trunk, _ = deform_point_cloud_by_keyframes(
+                trunk_raw, raw_poses, cur_poses, landmarks=landmarks, keyframes=keyframes, is_trunk_cloud=True
+            )
+            with self.pgo_lock:
+                self.openloop_poses = cur_poses
+                self.openloop_n_kfs = K
+                self.T_ol_raw_tail = T_ol_tail
+                self.last_openloop_stats = ol_stats
+                if len(self.online_loop_edges) == 0:
+                    self.opt_poses = cur_poses
+                    self.opt_bg_pts = opt_bg.astype(np.float32)
+                    self.opt_trunk_pts = opt_trunk.astype(np.float32)
+                    self._opt_bg_raw_len = len(bg_raw)
+                    self._opt_trunk_raw_len = len(trunk_raw)
+                    self.opt_n_kfs = K
+                    self.T_opt_raw_tail = T_ol_tail
+            self.pub_opt_path.publish(self._build_nav_path(cur_poses, stamp))
+            if len(opt_bg) > 0:
+                self.pub_bg_map.publish(pack_xyzrgb_uniform_pc2(opt_bg, self.bg_rgb, "camera_init", stamp))
+            if len(opt_trunk) > 0:
+                self.pub_matched_map.publish(pack_xyzrgb_uniform_pc2(opt_trunk, self.trunk_rgb, "camera_init", stamp))
+        else:
+            with self.pgo_lock:
+                self.openloop_poses = cur_poses
+                self.openloop_n_kfs = K
+                self.T_ol_raw_tail = T_ol_tail
+                self.last_openloop_stats = ol_stats
+
+        msg = (
+            f"[OPEN-LOOP SW-SBA] win=[{k_start}..{k_end}] ({ol_stats.get('n_lms', 0)} trunks, "
+            f"{ol_stats.get('n_gnd', 0)} gnd) | {ol_stats.get('iters', 0)} iters ({ol_stats.get('solve_ms', 0.0):.0f} ms)"
+        )
+        rospy.loginfo(f"[semantic_trunk] {msg}")
+        return True, msg
+
     def loop_closure_loop(self):
         while not rospy.is_shutdown():
-            if not self.loop_event.wait(timeout=0.3):
-                continue
-            self.loop_event.clear()
-            force = self._loop_force_full
-            self._loop_force_full = False
-            try:
-                self._run_online_loop_and_pgo(force_full=force)
-            except Exception as exc:
-                rospy.logwarn(f"[semantic_trunk] Online loop-closure/PGO warning: {exc}")
+            did_work = False
+            if self.openloop_event.is_set():
+                self.openloop_event.clear()
+                did_work = True
+                try:
+                    self._run_online_openloop_smoother()
+                except Exception as exc:
+                    rospy.logwarn(f"[semantic_trunk] Open-loop SW-SBA warning: {exc}")
+
+            if self.loop_event.is_set():
+                self.loop_event.clear()
+                did_work = True
+                force = self._loop_force_full
+                self._loop_force_full = False
+                try:
+                    self._run_online_loop_and_pgo(force_full=force)
+                except Exception as exc:
+                    rospy.logwarn(f"[semantic_trunk] Online loop-closure/PGO warning: {exc}")
+
+            if not did_work:
+                time.sleep(0.05)
 
     def handle_optimize_map(self, _req):
         if not self.enable_geometry:
@@ -967,6 +1126,64 @@ class SemanticTrunkNode:
                         prune_weak=self.prune_weak_on_save,
                     )
             saved_files.extend(map_saved)
+
+            # Open-loop SW-SBA final pass & export (also works when enable_loop_closure:=false!)
+            if self.enable_openloop_smoother:
+                with self.pgo_lock:
+                    need_ol_final = len(payload["keyframes"]) > self.openloop_n_kfs
+                if need_ol_final:
+                    try:
+                        self._run_online_openloop_smoother()
+                    except Exception as exc:
+                        rospy.logwarn(f"[semantic_trunk] Final open-loop SW-SBA warning: {exc}")
+
+                with self.pgo_lock:
+                    ol_poses = list(self.openloop_poses) if self.openloop_poses is not None else None
+                    has_loops_saved = len(self.online_loop_edges) > 0
+                if ol_poses is not None and len(ol_poses) == len(payload["keyframes"]):
+                    ol_tum = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_openloop_trajectory.tum")
+                    with open(ol_tum, "w") as f:
+                        f.write("# timestamp tx ty tz qx qy qz qw\n")
+                        for kf, T in zip(payload["keyframes"], ol_poses):
+                            qx, qy, qz, qw = rot_to_quat(T[:3, :3])
+                            f.write(
+                                f"{kf['stamp']:.6f} {T[0,3]:.6f} {T[1,3]:.6f} {T[2,3]:.6f} "
+                                f"{qx:.6f} {qy:.6f} {qz:.6f} {qw:.6f}\n"
+                            )
+                    saved_files.append(f"{ol_tum} ({len(ol_poses)} poses)")
+
+                    if not self.enable_loop_closure or not has_loops_saved:
+                        raw_p_all = [np.asarray(kf["T_w_imu"], dtype=np.float64) for kf in payload["keyframes"]]
+                        if len(trunk_pts) > 0:
+                            ol_trk, _ = deform_point_cloud_by_keyframes(
+                                trunk_pts, raw_p_all, ol_poses,
+                                landmarks=payload["landmarks"], keyframes=payload["keyframes"], is_trunk_cloud=True,
+                            )
+                            ol_trk_p = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_openloop_trunks_only.pcd")
+                            save_pcd(ol_trk_p, ol_trk, np.tile(np.array([self.trunk_rgb], dtype=np.uint8), (len(ol_trk), 1)))
+                            saved_files.append(f"{ol_trk_p} ({len(ol_trk)} pts)")
+                        else:
+                            ol_trk = np.empty((0, 3), dtype=np.float32)
+                        if len(bg_pts) > 0:
+                            ol_bg, _ = deform_point_cloud_by_keyframes(
+                                bg_pts, raw_p_all, ol_poses,
+                                landmarks=payload["landmarks"], keyframes=payload["keyframes"], is_trunk_cloud=False,
+                            )
+                            if len(ol_trk) > 0:
+                                tree_olt = cKDTree(ol_trk)
+                                d_olb, _ = tree_olt.query(ol_bg, k=1, distance_upper_bound=0.10)
+                                bg_olc = ol_bg[~np.isfinite(d_olb)]
+                                f_ol_pts = np.vstack([bg_olc, ol_trk])
+                                f_ol_rgb = np.vstack([
+                                    np.tile(np.array([self.bg_rgb], dtype=np.uint8), (len(bg_olc), 1)),
+                                    np.tile(np.array([self.trunk_rgb], dtype=np.uint8), (len(ol_trk), 1)),
+                                ])
+                            else:
+                                f_ol_pts = ol_bg
+                                f_ol_rgb = np.tile(np.array([self.bg_rgb], dtype=np.uint8), (len(ol_bg), 1))
+                            ol_full_p = os.path.join(self.save_map_dir, f"{self.save_map_prefix}_openloop_full_map.pcd")
+                            save_pcd(ol_full_p, f_ol_pts, f_ol_rgb)
+                            saved_files.append(f"{ol_full_p} ({len(f_ol_pts)} pts)")
 
             # M4.5: Run final full-trajectory PGO pass (if loop closure enabled & frames added) and export opt outputs
             if self.enable_loop_closure:
@@ -1359,11 +1576,22 @@ class SemanticTrunkNode:
                         trk = local_map[obs_k]
                         det_to_trk[orig_i] = trk
                         obs_track_pairs.append((geom_item, trk))
+                ground_obs = None
+                if self.enable_openloop_smoother and self.enable_ground_normal and len(local_lidar) >= 80:
+                    ground_obs = extract_local_ground_normal_body(local_lidar, T_w_imu)
                 with self.map_lock:
                     self.map_recorder.record_keyframe(
-                        kf_id, t_img, travel_m, T_w_imu, T_w_crect, obs_track_pairs
+                        kf_id, t_img, travel_m, T_w_imu, T_w_crect, obs_track_pairs, ground_obs=ground_obs
                     )
                 self._frame_counter += 1
+                # Trigger non-blocking causal open-loop SW-SBA every openloop_stride_m
+                if (
+                    self.enable_openloop_smoother
+                    and self._frame_counter >= self.openloop_cfg.min_window_kfs
+                    and (travel_m - self._last_openloop_travel) >= self.openloop_stride_m
+                ):
+                    self._last_openloop_travel = travel_m
+                    self.openloop_event.set()
                 # Trigger non-blocking background loop-closure check every loop_check_interval_m
                 if (
                     self.enable_loop_closure

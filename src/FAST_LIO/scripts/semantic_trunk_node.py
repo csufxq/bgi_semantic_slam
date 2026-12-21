@@ -707,8 +707,18 @@ class SemanticTrunkNode:
             existing.sort(key=lambda e: e["j"])
             new_edges = existing
 
+        # Use open-loop SW-SBA smoothed poses as odometry backbone when available (seamless Stage-1 -> Stage-2 coupling)
+        with self.pgo_lock:
+            ol_base = list(self.openloop_poses) if (self.enable_openloop_smoother and self.openloop_poses is not None) else None
+        if ol_base is not None and len(ol_base) > 0:
+            pgo_init_poses = [T.copy() for T in ol_base[:n_kf]]
+            for idx in range(len(pgo_init_poses), n_kf):
+                pgo_init_poses.append(pgo_init_poses[-1] @ (se3_inv(raw_poses[idx - 1]) @ raw_poses[idx]))
+        else:
+            pgo_init_poses = raw_poses
+
         # Solve sparse SE(3) Pose Graph Optimization (async in background thread -> zero frontend stall)
-        opt_poses, pgo_stats = optimize_pose_graph_se3(raw_poses, new_edges, self.pgo_cfg)
+        opt_poses, pgo_stats = optimize_pose_graph_se3(pgo_init_poses, new_edges, self.pgo_cfg)
         opt_landmarks, merged_pairs, _ = rebuild_global_landmarks_after_pgo(payload, opt_poses, new_edges)
 
         with self.lidar_lock:

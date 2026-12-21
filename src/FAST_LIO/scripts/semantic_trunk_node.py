@@ -58,11 +58,11 @@ except ImportError:
     Trigger = None
     TriggerResponse = None
 
+from incremental_pgo import IncrementalPGOConfig, IncrementalPoseGraphSE3
 from pose_graph_opt import (
     PGOConfig,
     deform_point_cloud_by_keyframes,
     detect_semantic_loop_edges,
-    optimize_pose_graph_se3,
     rebuild_global_landmarks_after_pgo,
     se3_inv,
     so3_log,
@@ -343,6 +343,7 @@ class SemanticTrunkNode:
         self.openloop_stride_m = float(rospy.get_param("~openloop_stride_m", 3.0))
         self.enable_ground_normal = bool(rospy.get_param("~enable_ground_normal", True))
         self.enable_loop_closure = bool(rospy.get_param("~enable_loop_closure", True))
+        self.pgo_backend = str(rospy.get_param("~pgo_backend", "auto")).strip() or "auto"
         self.loop_check_interval_m = float(rospy.get_param("~loop_check_interval_m", 2.5))
         self.loop_min_travel_gap_m = float(rospy.get_param("~loop_min_travel_gap_m", 30.0))
         self.save_map_on_exit = bool(rospy.get_param("~save_map_on_exit", True))
@@ -367,9 +368,19 @@ class SemanticTrunkNode:
         self.map_lock = threading.Lock()
         self.prune_weak_on_save = bool(rospy.get_param("~prune_weak_on_save", False))
 
-        # M4.5 Online Semantic Loop Closure + Open-Loop Sliding-Window SW-SBA state
+        # M4.5 Online Semantic Loop Closure (iSAM2-style Incremental SE(3) PGO) + Open-Loop SW-SBA state
         self.reloc_cfg = RelocConfig()
         self.pgo_cfg = PGOConfig()
+        self.inc_pgo = IncrementalPoseGraphSE3(
+            IncrementalPGOConfig(
+                pgo=self.pgo_cfg,
+                backend=self.pgo_backend,
+                enable_active_subgraph=True,
+                enable_chain_contraction=True,
+                contraction_threshold=600,
+                target_skeleton_nodes=240,
+            )
+        )
         self.openloop_cfg = OpenLoopSemanticConfig(
             window_travel_m=self.openloop_window_m,
             optimize_stride_m=self.openloop_stride_m,
@@ -717,8 +728,14 @@ class SemanticTrunkNode:
         else:
             pgo_init_poses = raw_poses
 
-        # Solve sparse SE(3) Pose Graph Optimization (async in background thread -> zero frontend stall)
-        opt_poses, pgo_stats = optimize_pose_graph_se3(pgo_init_poses, new_edges, self.pgo_cfg)
+        # Solve incremental SE(3) Pose Graph Optimization (active-subgraph + warm-start + chain contraction / optional GTSAM iSAM2)
+        if force_full or len(self.inc_pgo.loop_edges) == 0:
+            self.inc_pgo.reset()
+            self.inc_pgo.sync_odometry(pgo_init_poses)
+            opt_poses, pgo_stats = self.inc_pgo.add_loop_edges(new_edges, force_full=force_full)
+        else:
+            self.inc_pgo.sync_odometry(pgo_init_poses)
+            opt_poses, pgo_stats = self.inc_pgo.add_loop_edges(new_edges, force_full=False)
         opt_landmarks, merged_pairs, _ = rebuild_global_landmarks_after_pgo(payload, opt_poses, new_edges)
 
         with self.lidar_lock:
@@ -758,8 +775,10 @@ class SemanticTrunkNode:
         self.pub_markers.publish(self.build_trunk_markers(stamp))
 
         msg = (
-            f"[ONLINE LOOP CLOSURE] {len(new_edges)} edges | PGO {pgo_stats.get('iters', 0)} iters "
-            f"({pgo_stats.get('solve_ms', 0.0):.0f} ms) | loop res: "
+            f"[ONLINE LOOP CLOSURE | {pgo_stats.get('backend', 'inc')}] {len(new_edges)} edges | "
+            f"active={pgo_stats.get('n_active_nodes', len(opt_poses))}/{len(opt_poses)} "
+            f"(contract={pgo_stats.get('contracted', False)}) | {pgo_stats.get('iters', 0)} iters "
+            f"({pgo_stats.get('solve_ms', 0.0):.1f} ms) | loop res: "
             f"{pgo_stats.get('init_loop_trans_med_m', 0.0):.2f}m -> {pgo_stats.get('final_loop_trans_med_cm', 0.0):.2f}cm | "
             f"Landmarks: {len(landmarks)} -> {len(opt_landmarks)} ({len(merged_pairs)} loop pairs merged)"
         )

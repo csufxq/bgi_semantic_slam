@@ -99,3 +99,29 @@ roslaunch fast_lio mapping_botanic_semantic.launch \
   save_map_prefix:=unified_slam
 ```
 * 在线运行时会实时发布 `/semantic/openloop_path`，并在无闭环时同步更新 `/semantic/opt_path` 与 RViz 点云；按 `Ctrl+C` 退出时自动导出 `*_openloop_trajectory.tum`、`*_openloop_full_map.pcd` 与 `*_openloop_trunks_only.pcd`。
+
+---
+
+## 四、大规模多回环增量式 `SE(3)` PGO（iSAM2 思想：活跃子图 + 2 度链收缩 + GTSAM 自动适配）
+
+针对“几十公里、上万帧超大场景下，每次回环全量重算 PGO 会变慢卡顿”的扩展性瓶颈，新增 [incremental_pgo.py](../src/FAST_LIO/scripts/incremental_pgo.py) 并已直接替换接入在线节点 [semantic_trunk_node.py](../src/FAST_LIO/scripts/semantic_trunk_node.py)（参数 `pgo_backend:=auto`）：
+
+### 1. 核心架构（零外部 C++ 依赖 + 可选原生 GTSAM iSAM2 自动加速）
+1. **全批量向量化 `SE(3)` 李代数与稀疏装配**：`se3_exp_batch`、`se3_log_batch`、`se3_adjoint_batch`、`se3_right_jac_inv_batch`（与标量版误差 `< 2.3 × 10⁻¹⁶`），一次性完成全部边的雅可比与块矩阵构造；
+2. **持久增量状态 + 温启动 + 活跃回环连通分量隔离（iSAM2 局部重线性化思想）**：新增关键帧仅做 $O(\Delta N)$ 刚体递推；新回环边到达时通过回环弦区间合并仅锁定**受影响的活跃回环子图** $[a_{\min}, a_{\max}]$，前方未受影响历史段严格冻结（$O(1)$，改动量 `0.00 mm`），后方未受影响尾段仅做刚体顺延；
+3. **自适应 2 度里程计链精确收缩（Degree-2 Chain Contraction）**：当活跃子图超过 `600` 帧时，自动将无回环分叉的长里程计链经伴随矩阵协方差传播 $\Sigma_{u,v} = \sum \operatorname{Ad}(T_{k+1,v}^{-1}) \Sigma_k \operatorname{Ad}(T_{k+1,v}^{-1})^\top$ 收缩为紧凑骨架图（`~240` 节点），毫秒级求解后按各步协方差份额解析回代全量帧位姿；
+4. **原生 `gtsam.ISAM2` 透明后端**：若环境中安装了 `gtsam`（如 `pip install gtsam`），`pgo_backend:=auto` 会自动切换至 C++ `gtsam.ISAM2`（Huber 核）。
+
+### 2. 真实 `1018-00` 精度等价性与 20,000 帧大规模压测结果（[benchmark_incremental_pgo.py](../scripts/benchmark_incremental_pgo.py)）
+
+| 评测场景 | 原始标量全量 PGO (M4) | 向量化全量 PGO | **Ours 增量式 SE(3) PGO（活跃子图 + 链收缩）** | 相对加速比 / 精度对比 |
+| :--- | :---: | :---: | :---: | :--- |
+| **真实 `1018-00` (869 帧, 7 闭环)** | `2023.3 ms` (`ATE=0.350 m`) | `91.9 ms/次` (`0.350 m`) | **`33.1 ms`（链收缩，骨架 123/813）** | **61.2× 加速**，全轨迹最大偏差仅 **`1.21 mm`**（ATE 同为 `0.350 m`） |
+| **1,000 帧 (4 回环)** | `5399.0 ms` | `156.3 ms` (`0.373 m`) | **`33.4 ms/回环`**（活跃 240 帧，`0.372 m`） | **4.7×** vs 向量全量 / **161×** vs 标量全量 |
+| **2,500 帧 (5 回环)** | `13919.7 ms` | `567.4 ms` (`1.217 m`) | **`93.2 ms/回环`**（活跃 490 帧，`1.010 m`） | **6.1×** vs 向量全量 / **149×** vs 标量全量 |
+| **5,000 帧 (6 回环)** | `> 30,000 ms` | `1123.8 ms` (`7.246 m`) | **`47.0 ms/回环`**（活跃 823 帧，收缩，`2.451 m`） | **23.9×** 加速且病态条件数显著改善 |
+| **10,000 帧 (8 回环)** | `> 60,000 ms` | `2195.1 ms` (`55.27 m`) | **`80.2 ms/回环`**（活跃 1240 帧，`6.885 m`） | **27.4×** 加速 |
+| **20,000 帧 (10 回环, ~10-20 km)** | 不可用 | `4304.4 ms` (`357.5 m`) | **`115.4 ms/回环`**（活跃 1990 帧，`15.605 m`） | **37.3×** 加速，始终维持 ~100 ms 级实时响应 |
+
+![大规模增量式 SE(3) PGO 耗时扩展曲线与精度保持对比](assets/openloop/incremental_pgo_scaling.png)
+

@@ -22,6 +22,12 @@ import numpy as np
 def rot_to_quat(R):
     """Convert 3x3 rotation matrix to unit quaternion (qx, qy, qz, qw)."""
     R = np.asarray(R, dtype=np.float64)
+    if np.linalg.norm(R.T @ R - np.eye(3)) > 1e-6:
+        U, _, Vt = np.linalg.svd(R)
+        R = U @ Vt
+        if np.linalg.det(R) < 0.0:
+            U[:, -1] *= -1.0
+            R = U @ Vt
     tr = float(R[0, 0] + R[1, 1] + R[2, 2])
     if tr > 0.0:
         s = np.sqrt(tr + 1.0) * 2.0

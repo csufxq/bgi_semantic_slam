@@ -52,6 +52,25 @@ except ImportError:
 # ==========================================
 # 1. Batch-Vectorized SE(3) / SO(3) Lie Algebra (N, ...)
 # ==========================================
+def _project_so3(R):
+    """Project 3x3 matrix onto SO(3) via SVD to eliminate accumulated float/quat drift."""
+    U, _, Vt = np.linalg.svd(R)
+    R_p = U @ Vt
+    if np.linalg.det(R_p) < 0.0:
+        U[:, -1] *= -1.0
+        R_p = U @ Vt
+    return R_p
+
+
+def _sanitize_se3(T):
+    T_out = np.asarray(T, dtype=np.float64).copy()
+    R = T_out[:3, :3]
+    if np.linalg.norm(R.T @ R - np.eye(3)) > 1e-10:
+        T_out[:3, :3] = _project_so3(R)
+    T_out[3, :] = (0.0, 0.0, 0.0, 1.0)
+    return T_out
+
+
 def skew_batch(v):
     """(M, 3) -> (M, 3, 3) skew-symmetric matrices."""
     M = v.shape[0]
@@ -663,16 +682,16 @@ class IncrementalPoseGraphSE3:
 
         pgo_cfg = self.cfg.pgo
         for k in range(n_cur, n_target):
-            T_raw = np.asarray(base_poses[k], dtype=np.float64)
+            T_raw = _sanitize_se3(base_poses[k])
             self.raw_poses.append(T_raw)
             if k == 0:
                 self.opt_poses.append(T_raw.copy())
             else:
-                Z_prev = se3_inv(self.raw_poses[k - 1]) @ T_raw
+                Z_prev = _sanitize_se3(se3_inv(self.raw_poses[k - 1]) @ T_raw)
                 sig = _odom_sigmas_from_Z(Z_prev, pgo_cfg)
                 self.odom_Z.append(Z_prev)
                 self.odom_cov_diag.append(sig * sig)
-                self.opt_poses.append(self.opt_poses[k - 1] @ Z_prev)
+                self.opt_poses.append(_sanitize_se3(self.opt_poses[k - 1] @ Z_prev))
 
     def _update_gtsam(self, new_loops):
         """Native C++ GTSAM iSAM2 incremental update (used automatically when gtsam is installed)."""

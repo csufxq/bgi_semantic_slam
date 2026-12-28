@@ -249,4 +249,54 @@ pcl_viewer datasets/1006_03_eval/1006_03_fixed_openloop_openloop_full_map.pcd  #
 pcl_viewer datasets/1006_03_eval/1006_03_fixed_unified_opt_full_map.pcd        # SW-SBA + 增量 PGO（0.98 m）
 ```
 
+---
+
+## 六、双数据集同版本、同参数、官方 `evo` 独立重算整合总表（`1018-00` & `1006-03`）
+
+为确保论文主表数据可由第三方工具独立复核，我们用当前同一版代码（全部采用默认参数，零针对性调参）完成了 `1018_00_VLIO_rgbd.bag`（`live_fixed_unified`，`-s 15 -r 1.0`，在线 3 边增量 PGO 末次耗时 `69.0 ms`，树干合并 `44 → 38 棵`）与 `1006_03_VLIO_rgbd.bag`（`1006_03_fixed_unified`，在线 7 边增量 PGO 末次耗时 `99.5 ms`）的实机在线 ROS 回放，并编写独立评测脚本 [eval_with_evo.py](../scripts/eval_with_evo.py) 调用官方 **`evo 1.38.3`**（`evo_ape` / `evo_rpe`）对照官方 Leica RTC360 真值完成全指标重算与 CLI 逐项交叉校验（误差 `< 1e-5 m`）。
+
+> **统一 `evo` 评测口径**：
+> * 仅右乘 BotanicGarden 官方标定静态外参 `T_BMI088_VLP16`（来自 `calib_chain.yaml`，不含任何真值信息），将估计轨迹从 Livox BMI088 坐标系转换至 Leica 真值所在的 VLP-16 坐标系（消除约 `21 cm` 刚性杆臂在急转弯引入的 `~0.4–0.6%` 虚假 RPE 波动）；
+> * `3D ATE RMSE` / `XY ATE` / `Z ATE`：`evo_ape tum <gt> <est> -a --t_max_diff 0.05`（严格 `SE(3)` Umeyama 对齐，**无尺度缩放**）；
+> * `20 m RPE`：`evo_rpe tum <gt> <est> -r trans_part -d 20 -u m --all_pairs --t_max_diff 0.05`，统一报告 **`RMSE (%)`** 并附注 `Mean (%)`；
+> * `终点漂移 (dZ)`：`evo` 起点段刚体对齐（`align(..., n=N_init)`，前 `10 m / 40 m`），并与 `evo_ape --align_origin` 交叉核验一致。
+
+### 表 5：BotanicGarden `1018-00` & `1006-03` 同版本同口径 `evo` 实机整合对比表（官方 Leica GT）
+
+| 数据集（总长 / 匹配帧） | 实机运行模式 | 20 m RPE<br>`RMSE%` (`Mean%`) | **3D ATE RMSE** | **XY / Z ATE** | **终点漂移** (`dZ`) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`1018-00`**（单环）<br>`115.2 m` / `N = 534`<br>`live_fixed_unified_*.tum` | 1. 实机 Raw FAST-LIO2 | `2.806%` (`1.938%`) | `1.120 m` | `1.046 / 0.399 m` | `3.821 m` (`-1.627 m`) |
+| | 2. 开环单独 SW-SBA（0 闭环） | `2.573%` (`1.893%`) | **`0.981 m`** (-12.4%) | `0.978 /` **`0.070 m`** (-82.5%) | `3.260 m` (`+0.249 m`) |
+| | 3. **全功能 SW-SBA + Inc-PGO（3 闭环, `69.0 ms`）** | **`2.503%`** (`2.114%`) | **`0.347 m` (-69.0%)** | **`0.342 / 0.062 m`** | **`0.096 m`** (**`-0.016 m`**) |
+| **`1006-03`**（大尺度三环）<br>`686.2 m` / `N = 3,378`<br>`1006_03_fixed_unified_*.tum` | 1. 实机 Raw FAST-LIO2 | **`2.357%`** (`1.753%`) | `1.853 m` | `1.487 / 1.106 m` | `5.521 m` (`-5.078 m`) |
+| | 2. 开环单独 SW-SBA（0 闭环） | `2.504%` (`1.997%`) | **`1.235 m`** (-33.4%) | `1.149 /` **`0.452 m`** (-59.1%) | `4.323 m` (`+1.983 m`) |
+| | 3. **全功能 SW-SBA + Inc-PGO（7 闭环, `99.5 ms`）** | `2.481%` (`1.985%`) | **`0.979 m` (-47.2%)** | **`0.738`** / `0.643 m` | **`2.348 m`** (`+2.316 m`) |
+
+* **补充对照（零隐藏）**：
+  * `1006-03` 独立关闭闭环另跑一趟（`1006_03_fixed_openloop`，`N = 3,449`）：Raw `1.856 m (1.493 / 1.102)` → SW-SBA **`1.300 m` (-30.0%，`1.212 / 0.470 m`，终点漂移 `5.521 → 4.553 m`)**；
+  * 若直接拿原始 BMI088 `.tum` 不做外参转换喂给 `evo_ape`：`1018-00` 3D ATE 为 `1.135 → 0.997 → 0.364 m`，`1006-03` 为 `1.852 → 1.242 → 0.967 m`（与 VLP-16 口径仅差 `0.1–1.7 cm` 杆臂量）；
+  * `evo_ape --align_origin`（第 0 帧对齐）终点漂移：`1018-00` 为 `3.814 → 3.267 → 0.082 m`（`+2.4 cm`），`1006-03` 为 `5.542 → 4.315 → 2.277 m`（`+2.26 m`）。
+
+### `evo` 一键复验命令
+```bash
+cd /home/fxq/bgi_slam_ws
+
+# 1. 一键运行全部 evo 重算，导出 VLP-16 对齐后的 .tum 并通过 evo_ape / evo_rpe CLI 逐项校验
+python scripts/eval_with_evo.py --cli-verify
+
+# 2. 直接用原生 evo_ape / evo_rpe 单独核查任一轨迹（示例：1018-00 与 1006-03 全功能闭环）
+evo_ape tum datasets/gt_poses/gt_1018_00.tum /tmp/evo_eval/live_fixed_unified_opt_trajectory_vlp16.tum -a --t_max_diff 0.05
+evo_rpe tum datasets/gt_poses/gt_1018_00.tum /tmp/evo_eval/live_fixed_unified_opt_trajectory_vlp16.tum -r trans_part -d 20 -u m --all_pairs --t_max_diff 0.05
+evo_ape tum datasets/gt_poses/gt_1006_03.tum /tmp/evo_eval/1006_03_fixed_unified_opt_trajectory_vlp16.tum -a --t_max_diff 0.05
+evo_rpe tum datasets/gt_poses/gt_1006_03.tum /tmp/evo_eval/1006_03_fixed_unified_opt_trajectory_vlp16.tum -r trans_part -d 20 -u m --all_pairs --t_max_diff 0.05
+
+# 3. 绘制 evo 官方轨迹对比图（加 -p 弹窗）
+evo_traj tum \
+  /tmp/evo_eval/live_fixed_unified_trajectory_vlp16.tum \
+  /tmp/evo_eval/live_fixed_unified_openloop_trajectory_vlp16.tum \
+  /tmp/evo_eval/live_fixed_unified_opt_trajectory_vlp16.tum \
+  --ref datasets/gt_poses/gt_1018_00.tum -a --t_max_diff 0.05 -p
+```
+
+
 

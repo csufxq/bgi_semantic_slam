@@ -20,6 +20,11 @@ from scipy import sparse
 from scipy.sparse.linalg import spsolve
 from scipy.spatial import cKDTree
 
+try:
+    import open3d as _o3d
+except Exception:
+    _o3d = None
+
 
 # ==========================================
 # 1. Exact SO(3) / SE(3) Lie Group Utilities
@@ -356,6 +361,193 @@ def optimize_pose_graph_se3(init_poses, loop_edges, cfg: PGOConfig = None):
 # ==========================================
 # 3. Online-Protocol Semantic Loop Edge Builder
 # ==========================================
+def _voxel_downsample_np(pts, voxel_size):
+    if len(pts) == 0 or voxel_size <= 0.0:
+        return np.asarray(pts, dtype=np.float64)
+    pts = np.asarray(pts, dtype=np.float64)
+    ijk = np.floor(pts / float(voxel_size)).astype(np.int64) + 500000
+    keys = (ijk[:, 0] << 40) | (ijk[:, 1] << 20) | ijk[:, 2]
+    _, idx = np.unique(keys, return_index=True)
+    return pts[idx]
+
+
+def verify_submap_pair_icp(
+    pts_i_body,
+    pts_j_body,
+    Z_init,
+    coarse_dist=1.0,
+    fine_dist=0.32,
+    voxel_size=0.22,
+):
+    """Verify & refine a 6-DoF loop edge Z_ij (mapping kf j body -> kf i body) via local submap ICP.
+
+    Uses Open3D two-stage Huber Point-to-Plane ICP when available (with a clean SciPy trimmed
+    Point-to-Point fallback), and computes two-sided symmetric overlap (`fit_sym = min(fit_ji, fit_ij)`).
+    """
+    t0 = time.perf_counter()
+    Z_init = np.asarray(Z_init, dtype=np.float64)
+    pi = _voxel_downsample_np(pts_i_body, voxel_size)
+    pj = _voxel_downsample_np(pts_j_body, voxel_size)
+    if len(pi) < 80 or len(pj) < 80:
+        return {
+            "ok": False,
+            "Z_icp": Z_init,
+            "fit_ji": 0.0,
+            "fit_ij": 0.0,
+            "fit_sym": 0.0,
+            "rmse_m": 1e9,
+            "dt_init_m": 1e9,
+            "dr_init_deg": 180.0,
+            "time_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    if _o3d is not None:
+        src = _o3d.geometry.PointCloud()
+        src.points = _o3d.utility.Vector3dVector(pj)
+        dst = _o3d.geometry.PointCloud()
+        dst.points = _o3d.utility.Vector3dVector(pi)
+        dst.estimate_normals(
+            search_param=_o3d.geometry.KDTreeSearchParamHybrid(radius=0.75, max_nn=25)
+        )
+        loss = _o3d.pipelines.registration.HuberLoss(k=0.15)
+        est = _o3d.pipelines.registration.TransformationEstimationPointToPlane(loss)
+        stages = [float(coarse_dist)]
+        if float(coarse_dist) > 2.2:
+            stages.append(1.5)
+        stages.append(float(fine_dist))
+        T_cur = Z_init
+        for dist_th in stages:
+            reg = _o3d.pipelines.registration.registration_icp(
+                src,
+                dst,
+                dist_th,
+                T_cur,
+                est,
+                _o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=25),
+            )
+            T_cur = reg.transformation
+        Z_icp = np.asarray(T_cur, dtype=np.float64)
+    else:
+        # Pure SciPy/NumPy two-stage trimmed Point-to-Point ICP fallback
+        tree_i = cKDTree(pi)
+        Z_icp = Z_init.copy()
+        for max_d, n_it in ((coarse_dist, 15), (fine_dist, 15)):
+            for _ in range(n_it):
+                pj_t = (Z_icp[:3, :3] @ pj.T).T + Z_icp[:3, 3]
+                dists, nn = tree_i.query(pj_t, k=1, distance_upper_bound=max_d)
+                m = np.isfinite(dists)
+                if np.sum(m) < 40:
+                    break
+                A = pj[m]
+                B = pi[nn[m]]
+                ca, cb = A.mean(0), B.mean(0)
+                H = (A - ca).T @ (B - cb)
+                U, _, Vt = np.linalg.svd(H)
+                R = Vt.T @ U.T
+                if np.linalg.det(R) < 0:
+                    Vt[-1, :] *= -1
+                    R = Vt.T @ U.T
+                t = cb - R @ ca
+                Z_new = np.eye(4, dtype=np.float64)
+                Z_new[:3, :3] = R
+                Z_new[:3, 3] = t
+                step_d = float(np.linalg.norm(Z_new[:3, 3] - Z_icp[:3, 3]))
+                Z_icp = Z_new
+                if step_d < 1e-3:
+                    break
+
+    # Symmetric two-sided overlap & RMSE at fine_dist
+    pj_in_i = (Z_icp[:3, :3] @ pj.T).T + Z_icp[:3, 3]
+    tree_i = cKDTree(pi)
+    d_ji, _ = tree_i.query(pj_in_i, k=1, distance_upper_bound=float(fine_dist))
+    inl_ji = np.isfinite(d_ji)
+    fit_ji = float(np.mean(inl_ji))
+    rmse_ji = float(np.sqrt(np.mean(d_ji[inl_ji] ** 2))) if np.any(inl_ji) else 1e9
+
+    tree_j = cKDTree(pj_in_i)
+    d_ij, _ = tree_j.query(pi, k=1, distance_upper_bound=float(fine_dist))
+    fit_ij = float(np.mean(np.isfinite(d_ij)))
+    fit_sym = min(fit_ji, fit_ij)
+
+    dT = se3_inv(Z_init) @ Z_icp
+    dt_init = float(np.linalg.norm(dT[:3, 3]))
+    dr_init = float(np.degrees(np.linalg.norm(so3_log(dT[:3, :3]))))
+
+    return {
+        "ok": True,
+        "Z_icp": Z_icp,
+        "fit_ji": fit_ji,
+        "fit_ij": fit_ij,
+        "fit_sym": fit_sym,
+        "rmse_m": rmse_ji,
+        "dt_init_m": dt_init,
+        "dr_init_deg": dr_init,
+        "time_ms": (time.perf_counter() - t0) * 1000.0,
+    }
+
+
+def build_submap_provider_from_pcd(
+    full_pts,
+    raw_poses,
+    keyframes,
+    half_window_m=10.0,
+    voxel_size=0.22,
+):
+    """Build a cached keyframe -> local-3D-submap-in-body-frame provider from a saved full PCD.
+
+    Uses Z-weighted keyframe assignment so stacked revisit passes stay cleanly separated in time!
+    """
+    pts = np.asarray(full_pts, dtype=np.float64)
+    n_kf = len(raw_poses)
+    kf_pos = np.array([T[:3, 3] for T in raw_poses], dtype=np.float64)
+    travels = np.array([float(kf["travel_m"]) for kf in keyframes], dtype=np.float64)
+
+    z_scale = 5.5
+    kf_anchor = kf_pos.copy()
+    kf_anchor[:, 2] = (kf_pos[:, 2] - 0.85) * z_scale
+    pts_scaled = pts.copy()
+    pts_scaled[:, 2] = pts[:, 2] * z_scale
+    tree_kf = cKDTree(kf_anchor)
+    _, nn_kf = tree_kf.query(pts_scaled, k=1)
+
+    # Group world points by nearest keyframe index
+    order = np.argsort(nn_kf)
+    sorted_kf = nn_kf[order]
+    sorted_pts = pts[order]
+    bounds = np.searchsorted(sorted_kf, np.arange(n_kf + 1))
+
+    cache = {}
+
+    def get_submap_body(kf_idx):
+        kf_idx = int(kf_idx)
+        if kf_idx in cache:
+            return cache[kf_idx]
+        s0 = travels[kf_idx]
+        lo = int(np.searchsorted(travels, s0 - half_window_m, side="left"))
+        hi = int(np.searchsorted(travels, s0 + half_window_m, side="right"))
+        lo = max(0, lo)
+        hi = min(n_kf, hi)
+        chunks = []
+        for k in range(lo, hi):
+            a, b = bounds[k], bounds[k + 1]
+            if b > a:
+                chunks.append(sorted_pts[a:b])
+        if not chunks:
+            out = np.empty((0, 3), dtype=np.float64)
+        else:
+            pw = np.vstack(chunks)
+            T_inv = se3_inv(raw_poses[kf_idx])
+            pb = (T_inv[:3, :3] @ pw.T).T + T_inv[:3, 3]
+            # Keep compact ±18m local neighborhood for crisp ICP overlap
+            r2 = np.sum(pb[:, :2] ** 2, axis=1)
+            pb = pb[(r2 <= 18.0 ** 2) & (pb[:, 2] >= -3.0) & (pb[:, 2] <= 8.0)]
+            out = _voxel_downsample_np(pb, voxel_size)
+        cache[kf_idx] = out
+        return out
+
+    return get_submap_body
+
+
 def detect_semantic_loop_edges(
     map_data,
     reloc_cls,
@@ -368,15 +560,24 @@ def detect_semantic_loop_edges(
     min_edge_spacing_kf=15,
     trunk_pcd_pts=None,
     refine_icp_fn=None,
+    ref_poses=None,
+    submap_provider=None,
+    max_drift_ratio=0.06,
+    max_drift_cap_m=22.0,
+    min_inliers_large_map=4,
+    large_map_lm_thresh=60,
 ):
     """Stream through local submaps in chronological order (zero future leakage),
     run M3.3 semantic relocalization against historical landmarks (>min_travel_gap_m earlier),
+    apply unified physical reachability + optional local submap ICP verification,
     and emit 6-DoF keyframe-to-keyframe loop closure edges + matched landmark pairs.
     """
     landmarks = map_data["landmarks"]
     lm_by_id = {int(l["id"]): l for l in landmarks}
     keyframes = map_data["keyframes"]
     kf_idx_by_id = {int(kf["kf_id"]): idx for idx, kf in enumerate(keyframes)}
+    raw_poses = [np.asarray(kf["T_w_imu"], dtype=np.float64) for kf in keyframes]
+    check_poses = ref_poses if (ref_poses is not None and len(ref_poses) == len(keyframes)) else raw_poses
 
     submaps = build_submaps_fn(
         map_data, window_travel_m=window_travel_m, min_landmarks=3, stride_kf=stride_kf
@@ -394,6 +595,11 @@ def detect_semantic_loop_edges(
         if not res["success"]:
             continue
 
+        # On large maps (>=60 landmarks) without point-cloud ICP verification, require >=4 tree
+        # inliers to prevent O(M^3) 3-tree birthday-paradox false coincidences!
+        if submap_provider is None and len(hist_lms) >= large_map_lm_thresh and int(res["n_inliers"]) < min_inliers_large_map:
+            continue
+
         # Select the best historical anchor keyframe that co-observed the matched prior landmarks
         matched_prior_ids = [int(mid) for _, mid in res["matches"]]
         matched_pairs = [
@@ -405,7 +611,6 @@ def detect_semantic_loop_edges(
                 kf_votes[int(kid)] = kf_votes.get(int(kid), 0) + 1
         if not kf_votes:
             continue
-        # Pick historical keyframe with maximum co-visibility votes (tie-break: median kf_id)
         max_v = max(kf_votes.values())
         best_prior_kfs = sorted(k for k, v in kf_votes.items() if v == max_v)
         prior_kf_id = best_prior_kfs[len(best_prior_kfs) // 2]
@@ -413,13 +618,50 @@ def detect_semantic_loop_edges(
 
         i_idx = kf_idx_by_id[prior_kf_id]
         j_idx = kf_idx_by_id[rev_kf_id]
-        T_w_i = np.asarray(keyframes[i_idx]["T_w_imu"], dtype=np.float64)
+        if j_idx - i_idx < 30:
+            continue
+
+        T_w_i = raw_poses[i_idx]
         # res["T_map_query"] maps revisit anchor IMU frame -> prior map world frame!
         T_map_j = np.asarray(res["T_map_query"], dtype=np.float64)
         Z_ij = se3_inv(T_w_i) @ T_map_j
 
-        # Optional semantic+ICP refinement on matched trunk clouds
-        if trunk_pcd_pts is not None and refine_icp_fn is not None:
+        # 1. Unified physical reachability gate (evaluated in best available odometry/SW-SBA frame)
+        travel_gap = abs(float(keyframes[j_idx]["travel_m"]) - float(keyframes[i_idx]["travel_m"]))
+        T_pred_j = check_poses[i_idx] @ Z_ij
+        implied_drift = float(np.linalg.norm(T_pred_j[:3, 3] - check_poses[j_idx][:3, 3]))
+        drift_limit = min(float(max_drift_cap_m), max(6.5, float(max_drift_ratio) * travel_gap))
+        if implied_drift > drift_limit:
+            continue
+        # Reject physically flipped roll/pitch hypotheses (>22 deg tilt discrepancy)
+        ez_pred = T_pred_j[:3, 2]
+        ez_cur = check_poses[j_idx][:3, 2]
+        tilt_err_deg = float(np.degrees(np.arccos(np.clip(float(np.dot(ez_pred, ez_cur)), -1.0, 1.0))))
+        if tilt_err_deg > 22.0:
+            continue
+
+        # 2. Local 3D submap ICP geometric verification & refinement (kills all large-map false loops!)
+        # Use max(fit_ji, fit_ij) containment overlap so boundary submaps (start/end of trajectory)
+        # aren't penalized for partial footprint, combined with tight semantic-to-ICP consistency!
+        icp_fit_sym = None
+        icp_rmse_m = None
+        if submap_provider is not None:
+            pts_i = submap_provider(i_idx)
+            pts_j = submap_provider(j_idx)
+            ver = verify_submap_pair_icp(pts_i, pts_j, Z_ij, coarse_dist=0.90, fine_dist=0.32)
+            fit_best = max(ver["fit_ji"], ver["fit_ij"])
+            if (
+                not ver["ok"]
+                or fit_best < 0.42
+                or ver["rmse_m"] > 0.18
+                or ver["dt_init_m"] > 1.0
+                or ver["dr_init_deg"] > 8.0
+            ):
+                continue
+            Z_ij = ver["Z_icp"]
+            icp_fit_sym = round(fit_best, 3)
+            icp_rmse_m = round(ver["rmse_m"], 4)
+        elif trunk_pcd_pts is not None and refine_icp_fn is not None:
             P_prior = np.array([lm_by_id[mid]["p0_dbh"] for _, mid in matched_pairs], dtype=np.float64)
             P_rev = np.array([lm_by_id[qid]["p0_dbh"] for qid, _ in matched_pairs], dtype=np.float64)
             tp_tree = cKDTree(P_prior)
@@ -428,7 +670,7 @@ def detect_semantic_loop_edges(
             dr, _ = tr_tree.query(trunk_pcd_pts, k=1)
             dst_pts = trunk_pcd_pts[(dp < 1.8) & (dp < dr)]
             src_pts = trunk_pcd_pts[(dr < 1.8) & (dr < dp)]
-            T_w_j_raw = np.asarray(keyframes[j_idx]["T_w_imu"], dtype=np.float64)
+            T_w_j_raw = raw_poses[j_idx]
             T_sem_w = T_map_j @ se3_inv(T_w_j_raw)
             T_icp_w, icp_info = refine_icp_fn(src_pts, dst_pts, T_sem_w, max_corr_dist=0.35)
             if icp_info.get("icp_ok", False):
@@ -450,11 +692,12 @@ def detect_semantic_loop_edges(
                 "score": float(res["score"]),
                 "matched_pairs": matched_pairs,
                 "time_ms": float(res["time_ms"]),
+                "source": "semantic_trunk_icp" if submap_provider is not None else "semantic_trunk",
+                "icp_fit_sym": icp_fit_sym,
+                "icp_rmse_m": icp_rmse_m,
             }
         )
 
-    # Non-maximum suppression along revisit trajectory so redundant overlapping windows don't
-    # overwhelm odometry edges (keep strongest loop edges spaced by >= min_edge_spacing_kf)
     raw_detections.sort(key=lambda d: (-d["n_inliers"], d["pos_rmse_m"]))
     selected = []
     for det in raw_detections:
@@ -462,6 +705,111 @@ def detect_semantic_loop_edges(
             selected.append(det)
     selected.sort(key=lambda d: d["j"])
     return selected, raw_detections
+
+
+def detect_geometric_revisit_loop_edges(
+    keyframes,
+    ref_poses,
+    submap_provider,
+    existing_edges=None,
+    min_travel_gap_m=50.0,
+    max_search_dist_m=12.0,
+    stride_kf=12,
+    min_edge_spacing_kf=45,
+    min_sym_fitness=0.55,
+    max_rmse_m=0.18,
+    j_indices=None,
+):
+    """Bidirectional revisit geometric loop-closure complement using direction-invariant +/-10m local submaps.
+
+    Handles 180-degree opposite-direction revisits and tree-sparse zones where a forward-only 70 deg
+    camera sees too few common tree trunks. Only accepts loops with high TWO-SIDED overlap (`fit_sym`)
+    and tight Point-to-Plane RMSE.
+    """
+    n_kf = len(keyframes)
+    if n_kf < 60 or submap_provider is None:
+        return []
+
+    existing = list(existing_edges or [])
+    pos_ref = np.array([T[:3, 3] for T in ref_poses], dtype=np.float64)
+    travels = np.array([float(kf["travel_m"]) for kf in keyframes], dtype=np.float64)
+
+    if j_indices is None:
+        cand_js = list(range(50, n_kf, max(1, int(stride_kf))))
+        if (n_kf - 1) not in cand_js:
+            cand_js.append(n_kf - 1)
+    else:
+        cand_js = sorted({int(j) for j in j_indices if 50 <= int(j) < n_kf})
+
+    # Pre-build spatial tree over all reference positions
+    tree_pos = cKDTree(pos_ref[:, :2])
+    accepted = []
+
+    for j in cand_js:
+        if travels[j] < min_travel_gap_m + 10.0:
+            continue
+        if any(abs(j - e["j"]) < min_edge_spacing_kf for e in existing) or any(
+            abs(j - e["j"]) < min_edge_spacing_kf for e in accepted
+        ):
+            continue
+
+        # Find closest historical keyframe i with travel gap >= min_travel_gap_m
+        nbrs = tree_pos.query_ball_point(pos_ref[j, :2], r=float(max_search_dist_m))
+        valid_i = [
+            i for i in nbrs
+            if i < j - 40
+            and (travels[j] - travels[i]) >= float(min_travel_gap_m)
+            and float(np.linalg.norm(pos_ref[j] - pos_ref[i])) <= float(max_search_dist_m)
+        ]
+        if not valid_i:
+            continue
+        i = min(valid_i, key=lambda idx: float(np.linalg.norm(pos_ref[j] - pos_ref[idx])))
+
+        pts_i = submap_provider(i)
+        pts_j = submap_provider(j)
+        if len(pts_i) < 120 or len(pts_j) < 120:
+            continue
+
+        Z_init = se3_inv(ref_poses[i]) @ ref_poses[j]
+        ver = verify_submap_pair_icp(pts_i, pts_j, Z_init, coarse_dist=4.5, fine_dist=0.35)
+        if (
+            not ver["ok"]
+            or ver["fit_sym"] < float(min_sym_fitness)
+            or ver["rmse_m"] > float(max_rmse_m)
+            or ver["dt_init_m"] > 10.0
+            or ver["dr_init_deg"] > 25.0
+        ):
+            continue
+
+        # Tilt consistency check in world frame
+        T_pred_j = ref_poses[i] @ ver["Z_icp"]
+        tilt_err = float(
+            np.degrees(np.arccos(np.clip(float(np.dot(T_pred_j[:3, 2], ref_poses[j][:3, 2])), -1.0, 1.0)))
+        )
+        if tilt_err > 15.0:
+            continue
+
+        accepted.append(
+            {
+                "i": int(i),
+                "j": int(j),
+                "prior_kf_id": int(keyframes[i]["kf_id"]),
+                "revisit_kf_id": int(keyframes[j]["kf_id"]),
+                "travel_i": float(travels[i]),
+                "travel_j": float(travels[j]),
+                "Z_ij": ver["Z_icp"],
+                "n_inliers": 4,
+                "pos_rmse_m": float(ver["rmse_m"]),
+                "score": float(ver["fit_sym"]),
+                "matched_pairs": [],
+                "time_ms": float(ver["time_ms"]),
+                "source": "geometric_submap_icp",
+                "icp_fit_sym": round(ver["fit_sym"], 3),
+                "icp_rmse_m": round(ver["rmse_m"], 4),
+            }
+        )
+
+    return accepted
 
 
 # ==========================================

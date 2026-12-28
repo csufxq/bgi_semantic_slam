@@ -222,7 +222,10 @@ class OpenLoopSemanticConfig:
     trunk_min_obs_in_win: int = 3       # Only include landmarks observed >= 3 times in window
     trunk_min_linearity: float = 0.65   # Reject bushy/low-linearity detections
     trunk_min_lidar_pts: int = 80       # Reject sparse detections
-    trunk_obs_huber_delta: float = 2.5  # Robust Huber threshold on trunk observation factors
+    trunk_obs_loss: str = "cauchy"      # Redescending M-estimator prevents mis-associated stems from pulling yaw
+    trunk_obs_huber_delta: float = 2.5  # Robust scale threshold on trunk observation factors
+    trunk_max_obs_dev_m: float = 0.25   # Per-observation local XY deviation gate from track median (m)
+    trunk_max_track_std_m: float = 0.16 # Reject bimodal / twin-stem merged tracks inside local window (m)
 
     # --- Forest Geotropism (Verticality) ensemble prior on landmark axis d_m ---
     enable_verticality_prior: bool = True
@@ -347,11 +350,15 @@ def solve_semantic_window(
     for i in range(N - 1):
         Z_ij, ds, dth = odom_rel[i]
         scale_t = np.sqrt(max(ds, 0.05) + 0.5 * dth)
-        scale_r = np.sqrt(max(ds, 0.05) + cfg.turn_rot_beta * dth + cfg.turn_rot_gamma * dth * dth)
+        # Observability-aware rotation inflation:
+        # Roll/Pitch are directly constrained by trunk geotropism + ground normal -> allow sharp-turn relaxation.
+        # Yaw is unobservable from gravity/ground -> keep conservative LIO gyro prior to prevent sharp-turn yaw drift!
+        scale_rp = np.sqrt(max(ds, 0.05) + cfg.turn_rot_beta * dth + cfg.turn_rot_gamma * dth * dth)
+        scale_yaw = np.sqrt(max(ds, 0.05) + 0.5 * dth)
         s_xy = cfg.odom_sigma_xy_m * scale_t
         s_z = cfg.odom_sigma_z_m * scale_t
-        s_rp = np.radians(cfg.odom_sigma_rp_deg) * scale_r
-        s_yaw = np.radians(cfg.odom_sigma_yaw_deg) * scale_r
+        s_rp = np.radians(cfg.odom_sigma_rp_deg) * scale_rp
+        s_yaw = np.radians(cfg.odom_sigma_yaw_deg) * scale_yaw
         sigmas = np.array([s_xy, s_xy, s_z, s_rp, s_rp, s_yaw], dtype=np.float64)
         Omega = np.diag(1.0 / (sigmas * sigmas))
         odom_factors.append((i, i + 1, se3_inv(Z_ij), Omega))
@@ -398,7 +405,7 @@ def solve_semantic_window(
                 ax = float(np.dot(d_m, dp))
                 dp_perp = dp - ax * d_m
                 sq_pos = w_obs * (inv_var_perp * float(np.dot(dp_perp, dp_perp)) + inv_var_ax * ax * ax)
-                c_pos, _ = robust_weight_and_cost(sq_pos, loss="huber", delta=cfg.trunk_obs_huber_delta)
+                c_pos, _ = robust_weight_and_cost(sq_pos, loss=cfg.trunk_obs_loss, delta=cfg.trunk_obs_huber_delta)
                 total += c_pos
 
                 # Direction residual on S^2 tangent plane
@@ -407,7 +414,7 @@ def solve_semantic_window(
                     v_w = -v_w
                 r_dir = B_m.T @ v_w
                 sq_dir = w_obs * inv_var_dir * float(np.dot(r_dir, r_dir))
-                c_dir, _ = robust_weight_and_cost(sq_dir, loss="huber", delta=cfg.trunk_obs_huber_delta)
+                c_dir, _ = robust_weight_and_cost(sq_dir, loss=cfg.trunk_obs_loss, delta=cfg.trunk_obs_huber_delta)
                 total += c_dir
 
             # 4. Forest verticality prior on landmarks d_m
@@ -499,7 +506,7 @@ def solve_semantic_window(
                 dp = R_k @ p_imu + t_k - lms_p[m_idx]
                 Om_p = w_obs * Omega_pos_list[m_idx]
                 sq_pos = float(dp @ Om_p @ dp)
-                _, w_rob = robust_weight_and_cost(sq_pos, loss="huber", delta=cfg.trunk_obs_huber_delta)
+                _, w_rob = robust_weight_and_cost(sq_pos, loss=cfg.trunk_obs_loss, delta=cfg.trunk_obs_huber_delta)
                 Wp = w_rob * Om_p
 
                 Jk_p = np.zeros((3, 6), dtype=np.float64)
@@ -524,7 +531,7 @@ def solve_semantic_window(
                 r_dir = B_m.T @ v_w
                 w_d0 = w_obs * inv_var_dir
                 sq_dir = w_d0 * float(np.dot(r_dir, r_dir))
-                _, w_rob_d = robust_weight_and_cost(sq_dir, loss="huber", delta=cfg.trunk_obs_huber_delta)
+                _, w_rob_d = robust_weight_and_cost(sq_dir, loss=cfg.trunk_obs_loss, delta=cfg.trunk_obs_huber_delta)
                 wd = w_rob_d * w_d0
 
                 # J_phi = -B_m^T R_k [sign_v * v_imu]_x (2x3)
@@ -664,9 +671,29 @@ def _extract_window_observations(keyframes, k_start, k_end, cfg: OpenLoopSemanti
     for lid, items in sorted(raw_by_lm.items()):
         if len(items) < cfg.trunk_min_obs_in_win:
             continue
+        # Local track-consistency gate (using raw local LIO poses inside this 35m window):
+        # Within a single 10m pass, LIO drift is <5cm; any track jumping >25cm or bimodal (>16cm std)
+        # is a twin-stem / mis-association and must NOT pull pose optimization!
+        pts_w = []
+        for it in items:
+            kf_raw = keyframes[k_start + it["kf_idx"]]
+            T_raw = np.asarray(kf_raw["T_w_imu"], dtype=np.float64)
+            pts_w.append(T_raw[:3, :3] @ it["p_imu"] + T_raw[:3, 3])
+        pts_w = np.asarray(pts_w, dtype=np.float64)
+        med_xy = np.median(pts_w[:, :2], axis=0)
+        devs = np.linalg.norm(pts_w[:, :2] - med_xy, axis=1)
+        keep_mask = devs <= float(cfg.trunk_max_obs_dev_m)
+        kept_items = [it for it, ok in zip(items, keep_mask) if ok]
+        if len(kept_items) < cfg.trunk_min_obs_in_win:
+            continue
+        kept_xy = pts_w[keep_mask, :2]
+        std_xy = float(np.linalg.norm(np.std(kept_xy, axis=0)))
+        if std_xy > float(cfg.trunk_max_track_std_m):
+            continue
+
         local_m = len(lm_id_map)
         lm_id_map[lid] = local_m
-        for it in items:
+        for it in kept_items:
             obs_list.append(
                 {
                     "kf_idx": it["kf_idx"],

@@ -43,6 +43,7 @@ def main():
     parser.add_argument("--vis_every", type=int, default=50, help="Save visualization every N frames")
     parser.add_argument("--max_frames", type=int, default=0, help="0 = process all frames")
     parser.add_argument("--resume", action="store_true", help="Skip frames whose depth_npy already exists")
+    parser.add_argument("--save_fp16", action="store_true", help="Save depth_npy as float16 (~half disk size)")
     args = parser.parse_args()
 
     set_seed(0)
@@ -128,7 +129,7 @@ def main():
         depth[valid] = (fx * baseline) / disp[valid]
         depth[(depth < args.min_depth) | (depth > args.max_depth)] = 0.0
 
-        np.save(out_npy, depth)
+        np.save(out_npy, depth.astype(np.float16) if args.save_fp16 else depth)
         processed += 1
 
         if args.vis_every > 0 and (i % args.vis_every == 0 or i == total - 1):

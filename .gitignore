@@ -12,4 +12,5 @@ __pycache__/
 .vscode/
 third_party/
 datasets/*_work/
+datasets/*_eval/
 datasets/gt_poses/

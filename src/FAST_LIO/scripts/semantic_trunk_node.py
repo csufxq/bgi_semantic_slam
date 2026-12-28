@@ -62,10 +62,12 @@ from incremental_pgo import IncrementalPGOConfig, IncrementalPoseGraphSE3
 from pose_graph_opt import (
     PGOConfig,
     deform_point_cloud_by_keyframes,
+    detect_geometric_revisit_loop_edges,
     detect_semantic_loop_edges,
     rebuild_global_landmarks_after_pgo,
     se3_inv,
     so3_log,
+    verify_submap_pair_icp,
 )
 from semantic_map import SemanticMapRecorder, build_local_submaps, rot_to_quat
 from semantic_openloop_smoother import (
@@ -369,6 +371,7 @@ class SemanticTrunkNode:
         self.tracker = Trunk3DTracker(self.geom_cfg)
         self.tracker_lock = threading.Lock()
         self.map_recorder = SemanticMapRecorder(frame_id="camera_init")
+        self.kf_scans_body = {}  # kf_id -> compact (N,3) float32 body-frame LiDAR scan for submap ICP
         self.map_lock = threading.Lock()
         self.prune_weak_on_save = bool(rospy.get_param("~prune_weak_on_save", False))
 
@@ -594,8 +597,47 @@ class SemanticTrunkNode:
         ma.markers.append(txt)
         return ma
 
+    def _build_live_submap_provider(self, keyframes, raw_poses, half_window_m=18.0, ball_radius_m=12.0, voxel_size=0.22):
+        """Assemble direction-invariant centered 12m omnidirectional ball submaps (+/-18m accumulation)."""
+        with self.map_lock:
+            scans_snap = dict(self.kf_scans_body)
+        if len(scans_snap) < 10:
+            return None
+        travels = np.array([float(kf["travel_m"]) for kf in keyframes], dtype=np.float64)
+        kf_ids = [int(kf["kf_id"]) for kf in keyframes]
+        n_kf = len(keyframes)
+        cache = {}
+        r2_max = float(ball_radius_m) ** 2
+
+        def get_submap_body(kf_idx):
+            kf_idx = int(kf_idx)
+            if kf_idx in cache:
+                return cache[kf_idx]
+            s0 = travels[kf_idx]
+            lo = max(0, int(np.searchsorted(travels, s0 - half_window_m, side="left")))
+            hi = min(n_kf, int(np.searchsorted(travels, s0 + half_window_m, side="right")))
+            T_inv = se3_inv(raw_poses[kf_idx])
+            chunks = []
+            for k in range(lo, hi):
+                pts_b = scans_snap.get(kf_ids[k])
+                if pts_b is None or len(pts_b) == 0:
+                    continue
+                T_rel = T_inv @ raw_poses[k]
+                chunks.append((T_rel[:3, :3] @ pts_b.astype(np.float64).T).T + T_rel[:3, 3])
+            if not chunks:
+                out = np.empty((0, 3), dtype=np.float64)
+            else:
+                pb = np.vstack(chunks)
+                r2 = np.sum(pb[:, :2] ** 2, axis=1)
+                pb = pb[(r2 <= r2_max) & (pb[:, 2] >= -3.0) & (pb[:, 2] <= 8.0)]
+                out = voxel_downsample_xyz(pb.astype(np.float32), voxel_size).astype(np.float64)
+            cache[kf_idx] = out
+            return out
+
+        return get_submap_body
+
     def _run_online_loop_and_pgo(self, force_full=False):
-        """M4.5: Run semantic loop detection (Ours C: Pos+D+PCA) + sparse SE(3) PGO on a clean snapshot."""
+        """M4.5: Run semantic + geometric revisit loop detection with ICP verification & incremental SE(3) PGO."""
         with self.tracker_lock:
             with self.map_lock:
                 payload = self.map_recorder.build_map_payload(
@@ -614,8 +656,20 @@ class SemanticTrunkNode:
         raw_poses = [np.asarray(kf["T_w_imu"], dtype=np.float64) for kf in keyframes]
         n_kf = len(keyframes)
 
+        # Build best available reference poses (SW-SBA open-loop smoothed poses when available)
+        with self.pgo_lock:
+            ol_base = list(self.openloop_poses) if (self.enable_openloop_smoother and self.openloop_poses is not None) else None
+        if ol_base is not None and len(ol_base) > 0:
+            pgo_init_poses = [T.copy() for T in ol_base[:n_kf]]
+            for idx in range(len(pgo_init_poses), n_kf):
+                pgo_init_poses.append(pgo_init_poses[-1] @ (se3_inv(raw_poses[idx - 1]) @ raw_poses[idx]))
+        else:
+            pgo_init_poses = raw_poses
+
+        submap_provider = self._build_live_submap_provider(keyframes, raw_poses)
+
         if force_full:
-            edges, _ = detect_semantic_loop_edges(
+            sem_edges, _ = detect_semantic_loop_edges(
                 payload,
                 SemanticTreeRelocalizer,
                 self.reloc_cfg,
@@ -625,114 +679,155 @@ class SemanticTrunkNode:
                 window_travel_m=15.0,
                 stride_kf=5,
                 min_edge_spacing_kf=15,
+                ref_poses=pgo_init_poses,
+                submap_provider=submap_provider,
             )
-            if not edges:
-                return False, "No semantic loop closures detected yet."
-            new_edges = edges
+            geo_edges = detect_geometric_revisit_loop_edges(
+                keyframes,
+                pgo_init_poses,
+                submap_provider,
+                existing_edges=sem_edges,
+                min_travel_gap_m=max(50.0, self.loop_min_travel_gap_m),
+            )
+            new_edges = sorted(sem_edges + geo_edges, key=lambda e: e["j"])
+            if not new_edges:
+                return False, "No verified semantic or geometric loop closures detected yet."
         else:
-            # Fast incremental tail check (~4-8 ms): only query submaps near the newest keyframe
+            # Fast incremental tail check: semantic global reloc + ICP verify, plus bidirectional geometric revisit
             cur_travel = float(keyframes[-1]["travel_m"])
             if cur_travel < self.loop_min_travel_gap_m + 5.0:
                 return False, "Below min loop travel gap."
+
+            with self.pgo_lock:
+                existing = list(self.online_loop_edges)
+            added_any = False
+
             hist_lms = [
                 l for l in landmarks
                 if l.get("last_travel_m") is not None
                 and float(l["last_travel_m"]) <= cur_travel - self.loop_min_travel_gap_m
             ]
-            if len(hist_lms) < 3:
-                return False, "Not enough historical landmarks."
-
-            # Build properly populated 15m tail local submaps (slice last ~22m of travel so
-            # anchor submaps have full tree context, avoiding truncated 3-tree false coincidences)
-            tail_start = n_kf - 1
-            while tail_start > 0 and (cur_travel - float(keyframes[tail_start]["travel_m"])) < 22.0:
-                tail_start -= 1
-            tail_kfs = keyframes[tail_start:]
-            tail_submaps = build_local_submaps(
-                {"keyframes": tail_kfs},
-                window_travel_m=15.0,
-                min_landmarks=4,
-                stride_kf=5,
-            )
-            # Only evaluate submaps near the newest anchor whose window is well-populated
-            tail_submaps = [s for s in tail_submaps if (cur_travel - s["travel_m"]) <= 10.0 and len(s["trunks"]) >= 4]
-            if not tail_submaps:
-                return False, "No well-populated tail submaps yet."
-
-            reloc = SemanticTreeRelocalizer(hist_lms, self.reloc_cfg)
-            lm_by_id = {int(l["id"]): l for l in landmarks}
-            kf_idx_by_id = {int(kf["kf_id"]): idx for idx, kf in enumerate(keyframes)}
-
-            with self.pgo_lock:
-                existing = list(self.online_loop_edges)
-
-            added_any = False
-            for s in tail_submaps:
-                j_idx = kf_idx_by_id.get(int(s["anchor_kf_id"]))
-                if j_idx is None:
-                    continue
-                if any(abs(j_idx - e["j"]) < 15 for e in existing):
-                    continue
-                res = reloc.relocalize(s["trunks"], mode="pos_diam_pca")
-                if not res["success"] or int(res["n_inliers"]) < 4:
-                    continue
-
-                matched_prior_ids = [int(mid) for _, mid in res["matches"]]
-                matched_pairs = [
-                    (int(s["trunks"][qi]["gt_landmark_id"]), int(mid)) for qi, mid in res["matches"]
-                ]
-                kf_votes = {}
-                for mid in matched_prior_ids:
-                    for kid in lm_by_id[mid].get("kf_ids", []):
-                        kf_votes[int(kid)] = kf_votes.get(int(kid), 0) + 1
-                if not kf_votes:
-                    continue
-                max_v = max(kf_votes.values())
-                best_kfs = sorted(k for k, v in kf_votes.items() if v == max_v)
-                prior_kf_id = best_kfs[len(best_kfs) // 2]
-                i_idx = kf_idx_by_id.get(prior_kf_id)
-                if i_idx is None or j_idx - i_idx < 30:
-                    continue
-
-                T_w_i = raw_poses[i_idx]
-                T_map_j = np.asarray(res["T_map_query"], dtype=np.float64)
-                # Physical odometry-drift sanity bound: reject impossible >15% drift teleportation
-                travel_gap = abs(float(keyframes[j_idx]["travel_m"]) - float(keyframes[i_idx]["travel_m"]))
-                implied_drift = float(np.linalg.norm(T_map_j[:3, 3] - raw_poses[j_idx][:3, 3]))
-                if implied_drift > max(6.5, 0.12 * travel_gap):
-                    continue
-                Z_ij = se3_inv(T_w_i) @ T_map_j
-                existing.append(
-                    {
-                        "i": i_idx,
-                        "j": j_idx,
-                        "prior_kf_id": prior_kf_id,
-                        "revisit_kf_id": int(s["anchor_kf_id"]),
-                        "travel_i": float(keyframes[i_idx]["travel_m"]),
-                        "travel_j": float(keyframes[j_idx]["travel_m"]),
-                        "Z_ij": Z_ij,
-                        "n_inliers": int(res["n_inliers"]),
-                        "pos_rmse_m": float(res["pos_rmse_m"]),
-                        "score": float(res["score"]),
-                        "matched_pairs": matched_pairs,
-                    }
+            if len(hist_lms) >= 3:
+                tail_start = n_kf - 1
+                while tail_start > 0 and (cur_travel - float(keyframes[tail_start]["travel_m"])) < 22.0:
+                    tail_start -= 1
+                tail_kfs = keyframes[tail_start:]
+                min_req_trunks = 3 if submap_provider is not None else 4
+                tail_submaps = build_local_submaps(
+                    {"keyframes": tail_kfs},
+                    window_travel_m=15.0,
+                    min_landmarks=min_req_trunks,
+                    stride_kf=5,
                 )
-                added_any = True
+                tail_submaps = [s for s in tail_submaps if (cur_travel - s["travel_m"]) <= 10.0 and len(s["trunks"]) >= min_req_trunks]
+                if tail_submaps:
+                    reloc = SemanticTreeRelocalizer(hist_lms, self.reloc_cfg)
+                    lm_by_id = {int(l["id"]): l for l in landmarks}
+                    kf_idx_by_id = {int(kf["kf_id"]): idx for idx, kf in enumerate(keyframes)}
+
+                    for s in tail_submaps:
+                        j_idx = kf_idx_by_id.get(int(s["anchor_kf_id"]))
+                        if j_idx is None:
+                            continue
+                        if any(abs(j_idx - e["j"]) < 15 for e in existing):
+                            continue
+                        res = reloc.relocalize(s["trunks"], mode="pos_diam_pca")
+                        if not res["success"]:
+                            continue
+                        if submap_provider is None and int(res["n_inliers"]) < 4:
+                            continue
+
+                        matched_prior_ids = [int(mid) for _, mid in res["matches"]]
+                        matched_pairs = [
+                            (int(s["trunks"][qi]["gt_landmark_id"]), int(mid)) for qi, mid in res["matches"]
+                        ]
+                        kf_votes = {}
+                        for mid in matched_prior_ids:
+                            for kid in lm_by_id[mid].get("kf_ids", []):
+                                kf_votes[int(kid)] = kf_votes.get(int(kid), 0) + 1
+                        if not kf_votes:
+                            continue
+                        max_v = max(kf_votes.values())
+                        best_kfs = sorted(k for k, v in kf_votes.items() if v == max_v)
+                        prior_kf_id = best_kfs[len(best_kfs) // 2]
+                        i_idx = kf_idx_by_id.get(prior_kf_id)
+                        if i_idx is None or j_idx - i_idx < 30:
+                            continue
+
+                        T_w_i = raw_poses[i_idx]
+                        T_map_j = np.asarray(res["T_map_query"], dtype=np.float64)
+                        Z_ij = se3_inv(T_w_i) @ T_map_j
+
+                        # Unified kinematic reachability & tilt gate (evaluated on SW-SBA ref poses)
+                        travel_gap = abs(float(keyframes[j_idx]["travel_m"]) - float(keyframes[i_idx]["travel_m"]))
+                        T_pred_j = pgo_init_poses[i_idx] @ Z_ij
+                        implied_drift = float(np.linalg.norm(T_pred_j[:3, 3] - pgo_init_poses[j_idx][:3, 3]))
+                        if implied_drift > min(22.0, max(6.5, 0.06 * travel_gap)):
+                            continue
+                        tilt_err = float(
+                            np.degrees(np.arccos(np.clip(float(np.dot(T_pred_j[:3, 2], pgo_init_poses[j_idx][:3, 2])), -1.0, 1.0)))
+                        )
+                        if tilt_err > 22.0:
+                            continue
+
+                        # Local 3D submap ICP geometric verification & refinement
+                        icp_fit_sym = None
+                        icp_rmse_m = None
+                        if submap_provider is not None:
+                            ver = verify_submap_pair_icp(
+                                submap_provider(i_idx), submap_provider(j_idx), Z_ij, coarse_dist=0.90, fine_dist=0.32
+                            )
+                            fit_best = max(ver["fit_ji"], ver["fit_ij"])
+                            if (
+                                not ver["ok"]
+                                or fit_best < 0.42
+                                or ver["rmse_m"] > 0.18
+                                or ver["dt_init_m"] > 1.0
+                                or ver["dr_init_deg"] > 8.0
+                            ):
+                                continue
+                            Z_ij = ver["Z_icp"]
+                            icp_fit_sym = round(fit_best, 3)
+                            icp_rmse_m = round(ver["rmse_m"], 4)
+
+                        existing.append(
+                            {
+                                "i": i_idx,
+                                "j": j_idx,
+                                "prior_kf_id": prior_kf_id,
+                                "revisit_kf_id": int(s["anchor_kf_id"]),
+                                "travel_i": float(keyframes[i_idx]["travel_m"]),
+                                "travel_j": float(keyframes[j_idx]["travel_m"]),
+                                "Z_ij": Z_ij,
+                                "n_inliers": int(res["n_inliers"]),
+                                "pos_rmse_m": float(res["pos_rmse_m"]),
+                                "score": float(res["score"]),
+                                "matched_pairs": matched_pairs,
+                                "source": "semantic_trunk_icp" if submap_provider is not None else "semantic_trunk",
+                                "icp_fit_sym": icp_fit_sym,
+                                "icp_rmse_m": icp_rmse_m,
+                            }
+                        )
+                        added_any = True
+
+            # Bidirectional geometric revisit fallback on newest keyframe (for 180-deg opposite revisits)
+            if submap_provider is not None:
+                geo_tail = detect_geometric_revisit_loop_edges(
+                    keyframes,
+                    pgo_init_poses,
+                    submap_provider,
+                    existing_edges=existing,
+                    min_travel_gap_m=max(50.0, self.loop_min_travel_gap_m),
+                    j_indices=[n_kf - 1],
+                )
+                if geo_tail:
+                    existing.extend(geo_tail)
+                    added_any = True
 
             if not added_any:
                 return False, "No new loop closure edge on tail."
             existing.sort(key=lambda e: e["j"])
             new_edges = existing
-
-        # Use open-loop SW-SBA smoothed poses as odometry backbone when available (seamless Stage-1 -> Stage-2 coupling)
-        with self.pgo_lock:
-            ol_base = list(self.openloop_poses) if (self.enable_openloop_smoother and self.openloop_poses is not None) else None
-        if ol_base is not None and len(ol_base) > 0:
-            pgo_init_poses = [T.copy() for T in ol_base[:n_kf]]
-            for idx in range(len(pgo_init_poses), n_kf):
-                pgo_init_poses.append(pgo_init_poses[-1] @ (se3_inv(raw_poses[idx - 1]) @ raw_poses[idx]))
-        else:
-            pgo_init_poses = raw_poses
 
         # Solve incremental SE(3) Pose Graph Optimization (active-subgraph + warm-start + chain contraction / optional GTSAM iSAM2)
         if force_full or len(self.inc_pgo.loop_edges) == 0:
@@ -1627,10 +1722,23 @@ class SemanticTrunkNode:
                 ground_obs = None
                 if self.enable_openloop_smoother and self.enable_ground_normal and len(local_lidar) >= 80:
                     ground_obs = extract_local_ground_normal_body(local_lidar, T_w_imu)
+                # Cache compact body-frame scan (~250 pts @ 0.35m) for direction-invariant submap ICP loop verify
+                kf_scan_b = None
+                with self.lidar_lock:
+                    last_scan_w = self.lidar_frames[-1] if len(self.lidar_frames) > 0 else None
+                if last_scan_w is not None and len(last_scan_w) > 0:
+                    R_wi, t_wi = T_w_imu[:3, :3], T_w_imu[:3, 3]
+                    pb = (R_wi.T @ (last_scan_w.astype(np.float64) - t_wi).T).T
+                    r2 = np.sum(pb[:, :2] ** 2, axis=1)
+                    pb = pb[(r2 <= 18.0 ** 2) & (pb[:, 2] >= -2.5) & (pb[:, 2] <= 7.0)]
+                    if len(pb) > 0:
+                        kf_scan_b = voxel_downsample_xyz(pb.astype(np.float32), 0.35)
                 with self.map_lock:
                     self.map_recorder.record_keyframe(
                         kf_id, t_img, travel_m, T_w_imu, T_w_crect, obs_track_pairs, ground_obs=ground_obs
                     )
+                    if kf_scan_b is not None:
+                        self.kf_scans_body[int(kf_id)] = kf_scan_b
                 self._frame_counter += 1
                 # Trigger non-blocking causal open-loop SW-SBA every openloop_stride_m
                 if (
